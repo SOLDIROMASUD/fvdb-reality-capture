@@ -116,6 +116,8 @@ class TSDFInputDataset(torch.utils.data.Dataset):
         show_progress: bool,
         fusion_foreground_mask_paths: list[str | None] | None = None,
         fusion_reference_depths=None,
+        fusion_near_ratios=None,
+        max_disparity_px: float = 0.0,
         rendered_depth_fallback: float = 0.0,
         warm_start_from_render: bool = False,
         dlnr_iters: int = 10,
@@ -172,7 +174,12 @@ class TSDFInputDataset(torch.utils.data.Dataset):
         self.fusion_foreground_mask_paths = fusion_foreground_mask_paths
         # Per-view reference depth for the baseline (None -> mean rendered depth, the upstream rule)
         self.fusion_reference_depths = None if fusion_reference_depths is None else [float(v) for v in fusion_reference_depths]
+        # Per-view ratio (median SfM depth / near SfM depth) and the largest disparity (px) the stereo pair may reach
+        # at that near depth. With max_disparity_px > 0 the baseline of a view is lowered just enough to respect it.
+        self.fusion_near_ratios = None if fusion_near_ratios is None else [float(v) for v in fusion_near_ratios]
+        self.max_disparity_px = float(max_disparity_px)
         self._current_ref_depth = None
+        self._current_near_ratio = None
         self.camera_models = (
             camera_models
             if camera_models is not None
@@ -232,6 +239,7 @@ class TSDFInputDataset(torch.utils.data.Dataset):
             distortion_coeffs_i = self.distortion_coeffs[i].to(dtype=torch.float32, device=device)
             image_height, image_width = int(image_sizes[i][0].item()), int(image_sizes[i][1].item())
             self._current_ref_depth = self.fusion_reference_depths[i] if self.fusion_reference_depths is not None else None
+            self._current_near_ratio = self.fusion_near_ratios[i] if self.fusion_near_ratios is not None else None
 
             rgb_image, depth_image, weight_image = self.extract_single_tsdf_input(
                 world_to_cam_matrix=world_to_cam_matrix,
@@ -327,6 +335,15 @@ class TSDFInputDataset(torch.utils.data.Dataset):
 
         near = self.near * baseline
         far = self.far * baseline
+
+        # Disparity at depth Z is fx * baseline / Z, so a long focal length (fx in pixels) puts the nearer part of a
+        # view beyond DLNR's search range (~192 px) and its pixels are lost. Lower the baseline just enough to keep
+        # the disparity at the near depth of the view within max_disparity_px. near and far stay the absolute
+        # distances computed from the nominal baseline, so the band of depths that is fused does not move.
+        if self.max_disparity_px > 0 and not self.use_absolute_baseline and self._current_near_ratio:
+            cap = self.max_disparity_px / (float(projection_matrix[0, 0]) * self._current_near_ratio)
+            if cap < self.baseline_fraction_of_depth_or_absolute:
+                baseline = baseline * cap / self.baseline_fraction_of_depth_or_absolute
 
         # Render the stereo pair of images and clip to [0, 1]
         image_l, image_r, alpha_mask = self.render_stereo_pair(
@@ -869,6 +886,8 @@ def tsdf_from_splats_dlnr(
     dlnr_cache_path: str | pathlib.Path | None = None,
     fusion_foreground_mask_paths: list[str | None] | None = None,
     fusion_reference_depths=None,
+    fusion_near_ratios=None,
+    max_disparity_px: float = 0.0,
     rendered_depth_fallback: float = 0.0,
     warm_start_from_render: bool = False,
     dlnr_iters: int = 10,
@@ -1045,6 +1064,8 @@ def tsdf_from_splats_dlnr(
         show_progress=show_progress,
         fusion_foreground_mask_paths=fusion_foreground_mask_paths,
         fusion_reference_depths=fusion_reference_depths,
+        fusion_near_ratios=fusion_near_ratios,
+        max_disparity_px=max_disparity_px,
         rendered_depth_fallback=rendered_depth_fallback,
         warm_start_from_render=warm_start_from_render,
         dlnr_iters=dlnr_iters,
