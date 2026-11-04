@@ -65,17 +65,18 @@ class FusionBudgetConfig:
     (only ever raised), the others are conservative bounds that must be validated per scene scale."""
 
     vram_fraction: float = 0.8  # share of (free + already reserved by this process) that fusion may use
-    int_bytes_per_voxel: float = 25.0  # integration peak above the baseline, per voxel of the union grid (reserved memory)
-    int_safety: float = 1.3
+    int_bytes_per_voxel: float = 20.0  # integration peak ALLOCATED memory above the baseline, per voxel of the union grid (measured 14-20 B, 87-717 M voxels)
+    int_safety: float = 1.5  # covers the allocator's fragmentation: reserved memory reaches ~1.5x the allocated peak near the limit (measured)
     ext_bytes_per_voxel: float = 70.0  # extraction (marching cubes + colour sampling) peak above the baseline, per persistent voxel (measured 40-77)
     ext_safety: float = 1.2
+    ext_fixed_bytes_per_voxel: float = 10.0  # blocked extraction: per voxel of the whole volume, paid by every block (measured ~8.3 B: 1.1 GiB at 132.7 M voxels)
     union_ratio: float = 0.25  # persistent voxels / sum of the per-view allocations (measured 0.23); only used to decide the order
     order: str = "auto"  # "index" = as given; "cost" = cheapest views first; "auto" = "cost" only if the scene does not fit the budget
     reserve_bytes: int = int(1.5 * _GIB)  # headroom for the estimate itself and the per-view tensors
     persist_ratio: float = 0.5  # persistent / allocated voxels of a view after pruning (measured 0.52); raised online
     top_zones: int = 25
     blocked_extraction: bool = False  # the mesh is extracted in blocks: persistent voxels are limited by the accumulation, not by marching cubes
-    persist_bytes_per_voxel: float = 30.0  # GPU bytes per persistent voxel (grid + tsdf + weight + colour) kept between views
+    persist_bytes_per_voxel: float = 12.0  # GPU bytes per persistent voxel (grid + tsdf + weight + colour) kept between views (measured 11.2 B at 651 M voxels)
     persist_safety: float = 1.2
     min_block_bytes: int = int(2 * _GIB)  # room that one extraction block needs on top of the accumulated volume
     enforce: bool = True  # False: record the memory of every view but never skip one (measurements)
@@ -333,15 +334,18 @@ class TSDFMemoryBudget:
             )
         # Calibrate the per-voxel integration cost from the GROWTH of the peak between two large unions: at small unions a fixed
         # per-view overhead (tens of MB to ~1 GiB) would be mistaken for a per-voxel cost. Only ever raised.
+        # Calibrated on the ALLOCATED peak: the reserved peak jumps with the caching allocator's fragmentation and once inflated the estimate to
+        # 49 B/voxel, which skipped 15 views of a run whose real peak was 9 GiB against a 15.9 GiB budget.
+        peak_a = torch.cuda.max_memory_allocated(self.device)
         if v_union >= 20_000_000:
             prev = self._cal_prev
             if prev is not None and v_union > prev[0] * 1.2:
-                observed = (peak - prev[1]) / (v_union - prev[0])
+                observed = (peak_a - prev[1]) / (v_union - prev[0])
                 if observed > self.int_bpv:
                     rec["calibration"] = f"int_bytes_per_voxel raised {self.int_bpv:.1f} -> {observed * 1.1:.1f}"
                     self.int_bpv = observed * 1.1
             if prev is None or v_union > prev[0]:
-                self._cal_prev = (v_union, peak)
+                self._cal_prev = (v_union, peak_a)
         n_new = rec.get("n_new", 0)
         if n_new > 100_000:
             ratio = (v_state_after - rec["v_state_before"]) / n_new

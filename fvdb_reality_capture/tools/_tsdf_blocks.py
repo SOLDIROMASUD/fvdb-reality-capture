@@ -154,25 +154,27 @@ def extract_mesh_blocks(
     tile: int = 32,
     forced_blocks: int | None = None,
     manifest: dict | None = None,
+    fixed_bytes_per_voxel: float = 0.0,
 ):
     """Mesh the volume box by box. Returns CPU tensors (vertices, faces int64, raw colour samples) in the dtype of the sidecars;
     the vertices are ordered by edge key, not as the whole-grid kernel orders them (same set of vertices and faces).
 
     ``bytes_per_voxel``: GPU bytes per voxel read (safety factor included). The box size follows from ``cap_fn()`` (read at run time),
-    ``forced_blocks`` asks for at least that many boxes (tests). A box whose real size does not fit is split further."""
+    ``fixed_bytes_per_voxel``: GPU bytes per voxel of the WHOLE volume that every block costs regardless of its size (measured: reading a box
+    out of the fused grid has a peak that does not depend on the box, ~8 B per voxel of the grid). ``forced_blocks`` asks for at least that many boxes (tests). A box whose real size does not fit is split further."""
     t0 = time.time()
     ext = manifest if manifest is not None else {}
     tiles, counts = source.tile_counts(tile)
     total = int(counts.sum())
     cap = cap_fn()
-    v_max = cap / bytes_per_voxel
+    v_max = (cap - fixed_bytes_per_voxel * total) / bytes_per_voxel
     if forced_blocks:
         v_max = min(v_max, math.ceil(total / forced_blocks))
     if v_max < 1:
         raise RuntimeError(f"mesh extraction: no GPU memory left for a block (budget {cap / _GIB:.2f} GiB)")
     boxes = plan_blocks(tiles, counts, tile, v_max)
     ext.update(
-        mode="blocks", n_voxels=total, tile=tile, bytes_per_voxel=bytes_per_voxel, budget_gib=cap / _GIB,
+        mode="blocks", n_voxels=total, tile=tile, bytes_per_voxel=bytes_per_voxel, fixed_bytes_per_voxel=fixed_bytes_per_voxel, budget_gib=cap / _GIB,
         block_voxel_budget=int(v_max), n_blocks_planned=len(boxes), forced_blocks=forced_blocks, blocks=[],
     )
     print(f"[FUSION-BLOCKS] {total:,} voxels, budget {cap / _GIB:.1f} GiB at {bytes_per_voxel:.0f} B/voxel -> up to {int(v_max):,} voxels per block, "
@@ -190,7 +192,7 @@ def extract_mesh_blocks(
         if n == 0:
             continue
         cap_now = cap_fn()
-        if n * bytes_per_voxel > cap_now:
+        if n * bytes_per_voxel + fixed_bytes_per_voxel * total > cap_now:
             halves = _split_box(lo, hi, tile)
             if halves is None:
                 raise RuntimeError(f"mesh extraction: a block of {n:,} voxels does not fit the budget {cap_now / _GIB:.2f} GiB even at the smallest size")

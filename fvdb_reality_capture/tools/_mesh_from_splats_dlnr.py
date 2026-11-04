@@ -232,6 +232,7 @@ def mesh_from_splats_dlnr(
             cap_fn,
             bytes_per_voxel,
             forced_blocks=forced,
+            fixed_bytes_per_voxel=cfg.ext_fixed_bytes_per_voxel,
             manifest=fusion_manifest.setdefault("extraction", {}),
         )
         mesh_colors = raw_colors / 255.0
