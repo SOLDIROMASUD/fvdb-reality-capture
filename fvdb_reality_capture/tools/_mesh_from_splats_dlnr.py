@@ -48,10 +48,12 @@ def mesh_from_splats_dlnr(
     min_voxel_weight: float = 0.0,
     vram_fraction: float = 0.8,
     fusion_manifest: dict | None = None,
-    budget_order: str = "auto",
     extract_blocks: str | int = "auto",
     budget_enforce: bool = True,
-    accumulate: str = "gpu",
+    accumulate: str = "auto",
+    view_names: list[str] | None = None,
+    images_info: dict | None = None,
+    work_dir: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Extract a triangle mesh from a :class:`fvdb_reality_capture.GaussianSplat3d` using TSDF fusion from depth maps predicted from the Gaussian splat radiance field and the
@@ -156,12 +158,13 @@ def mesh_from_splats_dlnr(
 
         vram_fraction (float): Share of the GPU memory available to the process that TSDF fusion may use; a view whose
             integration would not fit is skipped (and reported) instead of running out of memory. ``0`` disables the check.
-        budget_order (str): ``"auto"``, ``"index"`` or ``"cost"``: integration order of the views under the memory budget.
         extract_blocks (str | int): ``"auto"`` (default): mesh the whole grid at once if that fits the memory budget (exactly as before) and in
             blocks of voxels otherwise; ``"off"``: never in blocks; an integer N: always in blocks, at least N of them (tests). The block
             size follows from the GPU memory available at run time. The mesh is the same set of vertices and faces either way.
         budget_enforce (bool): ``False`` records the memory use of every view but never skips one (measurements).
-        accumulate (str): ``"gpu"`` or ``"deposit"`` (volume kept in CPU memory, only the window of each view on the GPU; the mesh is extracted in blocks).
+        accumulate (str): ``"auto"`` (default: GPU memory until a view does not fit, then the deposit in CPU memory / memory-mapped files in ``work_dir``),
+            ``"gpu"`` or ``"deposit"``. With the deposit the mesh is extracted in blocks.
+        view_names, images_info, work_dir: image names, analysed / not considered images and the job's working folder; see ``tsdf_from_splats_dlnr``.
         fusion_manifest (dict | None): Filled in place with the per-view fusion decisions and the surface lost to skipped
             views (see :func:`tsdf_from_splats_dlnr`).
 
@@ -210,10 +213,12 @@ def mesh_from_splats_dlnr(
         num_workers=num_workers,
         vram_fraction=vram_fraction,
         fusion_manifest=fusion_manifest,
-        budget_order=budget_order,
         blocked_extraction=str(extract_blocks) != "off",
         budget_enforce=budget_enforce,
         accumulate=accumulate,
+        view_names=view_names,
+        images_info=images_info,
+        work_dir=work_dir,
     )
 
     if fusion_manifest is None:
@@ -233,14 +238,18 @@ def mesh_from_splats_dlnr(
     use_blocks = from_deposit or forced is not None or (str(extract_blocks) == "auto" and vram_fraction > 0 and n_vox * bytes_per_voxel > cap_fn())
     if use_blocks:
         print("Running marching cubes from TSDF in blocks...", flush=True)
-        mesh_vertices, mesh_faces, raw_colors = extract_mesh_blocks(
-            accum_grid if from_deposit else GridVoxelSource(accum_grid, tsdf, colors),
-            cap_fn,
-            bytes_per_voxel,
-            forced_blocks=forced,
-            fixed_bytes_per_voxel=0.0 if from_deposit else cfg.ext_fixed_bytes_per_voxel,
-            manifest=fusion_manifest.setdefault("extraction", {}),
-        )
+        try:
+            mesh_vertices, mesh_faces, raw_colors = extract_mesh_blocks(
+                accum_grid if from_deposit else GridVoxelSource(accum_grid, tsdf, colors),
+                cap_fn,
+                bytes_per_voxel,
+                forced_blocks=forced,
+                fixed_bytes_per_voxel=0.0 if from_deposit else cfg.ext_fixed_bytes_per_voxel,
+                manifest=fusion_manifest.setdefault("extraction", {}),
+            )
+        finally:
+            if from_deposit:
+                accum_grid.close()  # deletes the memory-mapped files of the deposit, also when the extraction fails
         mesh_colors = raw_colors / 255.0
         mesh_colors.clip_(min=0.0, max=1.0)
         return mesh_vertices, mesh_faces, mesh_colors

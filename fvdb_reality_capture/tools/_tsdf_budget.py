@@ -70,8 +70,6 @@ class FusionBudgetConfig:
     ext_bytes_per_voxel: float = 70.0  # extraction (marching cubes + colour sampling) peak above the baseline, per persistent voxel (measured 40-77)
     ext_safety: float = 1.2
     ext_fixed_bytes_per_voxel: float = 10.0  # blocked extraction: per voxel of the whole volume, paid by every block (measured ~8.3 B: 1.1 GiB at 132.7 M voxels)
-    union_ratio: float = 0.25  # persistent voxels / sum of the per-view allocations (measured 0.23); only used to decide the order
-    order: str = "auto"  # "index" = as given; "cost" = cheapest views first; "auto" = "cost" only if the scene does not fit the budget
     reserve_bytes: int = int(1.5 * _GIB)  # headroom for the estimate itself and the per-view tensors
     persist_ratio: float = 0.5  # persistent / allocated voxels of a view after pruning (measured 0.52); raised online
     top_zones: int = 25
@@ -104,6 +102,9 @@ class TSDFMemoryBudget:
         self.int_bpv = config.int_bytes_per_voxel
         self.rho = config.persist_ratio
         self.enabled = True
+        self.defer_skip = False  # automatic accumulation: a view that does not fit the GPU is reported (``deferred``), not skipped
+        self.deferred: dict | None = None
+        self.names: list[str] | None = None  # image name of each view, for the manifest
         self._skipped_points: dict[int, np.ndarray] = {}
         self._last: dict | None = None
         self._est_seconds = 0.0
@@ -114,7 +115,7 @@ class TSDFMemoryBudget:
         self.base_reserved = torch.cuda.memory_reserved(device)
         free, _ = torch.cuda.mem_get_info(device)
         self.manifest.update(
-            version=1,
+            version=2,
             params=dict(
                 vram_fraction=config.vram_fraction,
                 int_bytes_per_voxel=config.int_bytes_per_voxel,
@@ -192,57 +193,6 @@ class TSDFMemoryBudget:
             n_new += int((~accum_grid.coords_in_grid(_unpack(chunk).to(torch.int32))).sum())
         return dict(n_valid_px=n_valid, n_point_voxels=n_point, n_alloc=n_alloc, n_new=n_new), point_ijk
 
-    # ----------------------------------------------------------------------------------------------- order
-
-    @torch.no_grad()
-    def plan_order(self, dataset, camera_to_world_matrices: torch.Tensor, projection_matrices: torch.Tensor, depth_dtype: torch.dtype) -> list[int]:
-        """Order in which to integrate the views. Views are cheap or expensive in voxels (a distant view of a wall allocates 10-50x more than a
-        close one) and every view that does not fit is lost, so when the scene does not fit the budget the CHEAPEST views go first: the surface
-        that ends up without coverage is then the one that only the most expensive views see. If everything fits (or ``order == "index"``) the
-        given order is kept, so a scene that fits is integrated exactly as before."""
-        n = len(dataset)
-        order = list(range(n))
-        mode = self.cfg.order
-        if mode == "index":
-            self.manifest["order"] = dict(mode="index", requested=mode)
-            return order
-        costs = []
-        t0 = time.time()
-        for i in range(n):
-            _, depth, weight = dataset[i]
-            depth = depth.to(depth_dtype)
-            weight = weight.to(depth_dtype)
-            depth = torch.where(weight > 0, depth, torch.zeros_like(depth))
-            try:
-                costs.append(self.view_cost(depth, weight, projection_matrices[i], camera_to_world_matrices[i]))
-            except (_KeyRangeError, torch.OutOfMemoryError):
-                torch.cuda.empty_cache()
-                costs.append(-1)
-        self._est_seconds += time.time() - t0
-        known = [c for c in costs if c >= 0]
-        cap = self._cap()
-        persist_est = self.cfg.union_ratio * float(sum(known))
-        v_cap = self._v_cap_ext(cap)
-        fits = persist_est <= 0.9 * v_cap or len(known) < n
-        if mode == "cost" or (mode == "auto" and not fits):
-            order = sorted(range(n), key=lambda i: (costs[i] if costs[i] >= 0 else 1 << 60, i))
-        self.manifest["order"] = dict(
-            mode="cost" if order != list(range(n)) else "index",
-            requested=mode,
-            sum_alloc=int(sum(known)),
-            persistent_voxels_estimate=int(persist_est),
-            extraction_budget_voxels=int(v_cap),
-            scene_fits_budget=bool(fits),
-            view_alloc=[int(c) for c in costs],
-        )
-        if order != list(range(n)):
-            print(
-                f"[FUSION-BUDGET] the scene does not fit the budget (~{persist_est / 1e6:.0f} M persistent voxels against {v_cap / 1e6:.0f} M): "
-                f"integrating the cheapest views first",
-                flush=True,
-            )
-        return order
-
     # ----------------------------------------------------------------------------------------------- decision
 
     def admit(self, view: int, accum_grid: Grid, depth: torch.Tensor, weight: torch.Tensor, proj: torch.Tensor, c2w: torch.Tensor) -> bool:
@@ -250,6 +200,9 @@ class TSDFMemoryBudget:
         t0 = time.time()
         v_state = int(accum_grid.num_voxels)
         rec: dict = dict(view=int(view), v_state_before=v_state)
+        if self.names is not None and int(view) < len(self.names):
+            rec["name"] = self.names[int(view)]
+        self.deferred = None
         self._last = rec
         try:
             est, point_ijk = self._estimate(accum_grid, depth, weight, proj, c2w)
@@ -291,6 +244,10 @@ class TSDFMemoryBudget:
         rec["est_seconds"] = time.time() - t0
         self._est_seconds += rec["est_seconds"]
         if rec["decision"] == "skipped":
+            if self.defer_skip:
+                self.deferred = rec
+                torch.cuda.empty_cache()
+                return False
             self._finish_skip(view, rec, point_ijk, t0)
             return False
         self.manifest["views"].append(rec)

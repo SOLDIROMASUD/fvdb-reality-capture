@@ -60,9 +60,9 @@ class DilationTest(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class BudgetPolicyTest(unittest.TestCase):
-    def _budget(self, fraction: float, order: str = "auto"):
+    def _budget(self, fraction: float):
         return TSDFMemoryBudget(
-            FusionBudgetConfig(vram_fraction=fraction, order=order),
+            FusionBudgetConfig(vram_fraction=fraction),
             voxel_size=0.01,
             truncation_margin=0.04,
             state_bytes_per_voxel=7.0,

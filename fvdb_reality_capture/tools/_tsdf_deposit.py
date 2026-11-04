@@ -17,6 +17,7 @@ of voxels is a few contiguous slices of the key array. The deposit is a ``VoxelS
 """
 
 import os
+import shutil
 import time
 
 import numpy as np
@@ -26,6 +27,29 @@ from fvdb import Grid
 from ._tsdf_blocks import VoxelSource
 from ._tsdf_budget import _GIB, _OFF, _pack, _unpack
 from ._tsdf_window import update_mask
+
+
+def ram_available_bytes() -> int:
+    """Memory this process can still use: the smaller of the container limit (cgroup v2 or v1) minus what the container already uses, and the
+    host's MemAvailable. Read at run time, never a fixed amount."""
+    limits = []
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    limits.append(int(line.split()[1]) * 1024)
+    except OSError:
+        pass
+    for lim, cur in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"), ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes")):
+        try:
+            with open(lim) as fh:
+                m = fh.read().strip()
+            if m != "max" and int(m) < (1 << 60):
+                with open(cur) as fh:
+                    limits.append(int(m) - int(fh.read().strip()))
+        except (OSError, ValueError):
+            pass
+    return max(0, min(limits)) if limits else 1 << 62
 
 
 class _Store:
@@ -44,9 +68,13 @@ class _Store:
 
 
 class TSDFDeposit(VoxelSource):
-    def __init__(self, voxel_size, margin, device, dtype, num_channels, scan_chunk=32_000_000, small_ratio=0.05, small_min=4_000_000, memmap_dir=None):
+    def __init__(self, voxel_size, margin, device, dtype, num_channels, scan_chunk=32_000_000, small_ratio=0.05, small_min=4_000_000, memmap_dir=None, ram_fraction=0.5):
         self.vs, self.margin, self.dev, self.dtype, self.nch = float(voxel_size), float(margin), torch.device(device), dtype, num_channels
         self.chunk, self.small_ratio, self.small_min, self.memmap_dir = scan_chunk, small_ratio, small_min, memmap_dir
+        self.ram_fraction = ram_fraction  # share of the available RAM the stores may take before the arrays go to files
+        self.memmap_used = False
+        self.memmap_min_rows = 20_000_000  # smaller arrays always stay in RAM
+        self._store_bytes = 15
         self.voxel_size = torch.full((3,), self.vs, dtype=torch.float64, device=self.dev)
         self.origin = torch.zeros(3, dtype=torch.float64, device=self.dev)
         self.base = self._empty()
@@ -59,14 +87,72 @@ class TSDFDeposit(VoxelSource):
         return _Store(torch.empty(0, dtype=torch.int64), torch.empty(0, dtype=self.dtype), torch.empty(0, dtype=self.dtype), torch.empty((0, self.nch), dtype=torch.uint8))
 
     def _alloc(self, n, dtype, tail=()):
-        """A CPU tensor of n rows: in RAM, or backed by a memory-mapped file in ``memmap_dir`` when one is given (the deposit then may exceed RAM)."""
+        """A CPU tensor of n rows: in RAM, or backed by a memory-mapped file in ``memmap_dir`` when the new store (15 B per voxel; the old one is already
+        counted in the memory in use, so it is not counted twice) would take more than ``ram_fraction`` of the RAM available right now.
+        The first version doubled the size, which sent a deposit of 590 M voxels to disk while 20 GB of RAM were still free."""
         shape = (n, *tail)
-        if self.memmap_dir is None or n < 50_000_000:
+        if self.memmap_dir is None or n < self.memmap_min_rows or n * self._store_bytes <= self.ram_fraction * ram_available_bytes():
             return torch.empty(shape, dtype=dtype)
+        os.makedirs(self.memmap_dir, exist_ok=True)
+        free = shutil.disk_usage(self.memmap_dir).free
+        if n * self._store_bytes * 1.1 > free:
+            raise RuntimeError(
+                f"TSDF deposit: {n:,} voxels need {n * self._store_bytes / (1 << 30):.1f} GiB, more than the RAM available "
+                f"({ram_available_bytes() / (1 << 30):.1f} GiB) and more than the free disk space in {self.memmap_dir} ({free / (1 << 30):.1f} GiB)"
+            )
+        self.memmap_used = True
         self._n_files += 1
         npdt = {torch.int64: np.int64, torch.float16: np.float16, torch.float32: np.float32, torch.uint8: np.uint8}[dtype]
         path = os.path.join(self.memmap_dir, f"deposit_{os.getpid()}_{self._n_files}.bin")
         return torch.from_numpy(np.memmap(path, dtype=npdt, mode="w+", shape=shape))
+
+    def close(self) -> None:
+        """Release the stores and delete the memory-mapped files (also called when the job fails)."""
+        self.base, self.small = self._empty(), self._empty()
+        if self.memmap_dir is not None and self._n_files:
+            for f in os.listdir(self.memmap_dir):
+                if f.startswith(f"deposit_{os.getpid()}_"):
+                    try:
+                        os.remove(os.path.join(self.memmap_dir, f))
+                    except OSError:
+                        pass
+            try:
+                os.rmdir(self.memmap_dir)
+            except OSError:
+                pass
+
+    @torch.no_grad()
+    def adopt_grid(self, grid: Grid, tsdf: torch.Tensor, weights: torch.Tensor, colors: torch.Tensor) -> None:
+        """Take over the state of a GPU accumulation (packed keys sorted, state in the same order). Done in slabs along x so that the GPU needs only a
+        few bytes per voxel on top of the state it already holds; slabs follow each other in x, so concatenating them keeps the keys sorted."""
+        assert self.num_voxels == 0
+        if grid.num_voxels == 0:
+            return
+        b = grid.bbox.cpu().tolist()
+        lo, hi = b[0], b[1]
+        slab = 64
+        ks, ts, ws, cs = [], [], [], []
+        for xs in range(lo[0], hi[0] + 1, slab):
+            sub = grid.clipped_grid((xs, lo[1], lo[2]), (xs + slab - 1, hi[1], hi[2]))
+            if sub.num_voxels == 0:
+                continue
+            k = _pack(sub.ijk)
+            o = torch.argsort(k)
+            ks.append(k[o].cpu())
+            ts.append(sub.inject_from(grid, tsdf)[o].cpu())
+            ws.append(sub.inject_from(grid, weights)[o].cpu())
+            cs.append(sub.inject_from(grid, colors)[o].cpu())
+            del sub, k, o
+        n = sum(int(k.shape[0]) for k in ks)
+        out = []
+        for name, parts in (("keys", ks), ("t", ts), ("w", ws), ("c", cs)):
+            dst = self._alloc(n, parts[0].dtype, tuple(parts[0].shape[1:]))
+            o = 0
+            for p in parts:
+                dst[o:o + p.shape[0]] = p
+                o += p.shape[0]
+            out.append(dst)
+        self.base = _Store(*out)
 
     @property
     def num_voxels(self) -> int:  # noqa: D401
