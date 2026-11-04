@@ -1157,8 +1157,20 @@ def tsdf_from_splats_dlnr(
     )
     enumerator = tqdm.tqdm(dataloader, unit="imgs", desc="Extracting TSDF") if show_progress else dataloader
 
+    def _timed_inputs(it, rec):
+        """Iterate the per-view inputs and add the time spent waiting for each one (DLNR runs while the inputs are produced) to the manifest."""
+        it = iter(it)
+        while True:
+            t0 = time.time()
+            try:
+                x = next(it)
+            except StopIteration:
+                return
+            rec["input_wait_seconds"] = rec.get("input_wait_seconds", 0.0) + time.time() - t0
+            yield x
+
     try:
-        for k, tsdf_input in enumerate(enumerator):
+        for k, tsdf_input in enumerate(_timed_inputs(enumerator, acc)):
             i = order[k]
             cam_to_world_matrix = camera_to_world_matrices[i].to(dtype=torch.float32, device=device)
             projection_matrix = projection_matrices[i].to(dtype=torch.float32, device=device)

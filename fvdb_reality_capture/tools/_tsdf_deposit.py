@@ -68,7 +68,7 @@ class _Store:
 
 
 class TSDFDeposit(VoxelSource):
-    def __init__(self, voxel_size, margin, device, dtype, num_channels, scan_chunk=32_000_000, small_ratio=0.05, small_min=4_000_000, memmap_dir=None, ram_fraction=0.5):
+    def __init__(self, voxel_size, margin, device, dtype, num_channels, scan_chunk=32_000_000, small_ratio=0.05, small_min=4_000_000, memmap_dir=None, ram_fraction=0.8):
         self.vs, self.margin, self.dev, self.dtype, self.nch = float(voxel_size), float(margin), torch.device(device), dtype, num_channels
         self.chunk, self.small_ratio, self.small_min, self.memmap_dir = scan_chunk, small_ratio, small_min, memmap_dir
         self.ram_fraction = ram_fraction  # share of the available RAM the stores may take before the arrays go to files
@@ -89,7 +89,8 @@ class TSDFDeposit(VoxelSource):
     def _alloc(self, n, dtype, tail=()):
         """A CPU tensor of n rows: in RAM, or backed by a memory-mapped file in ``memmap_dir`` when the new store (15 B per voxel; the old one is already
         counted in the memory in use, so it is not counted twice) would take more than ``ram_fraction`` of the RAM available right now.
-        The first version doubled the size, which sent a deposit of 590 M voxels to disk while 20 GB of RAM were still free."""
+        The first version doubled the size, which sent a deposit of 590 M voxels to disk while 20 GB of RAM were still free; the next one used half of
+        the available RAM and still sent 893 M voxels (13.4 GB, with 26 GB free) to a disk with a quota: the share is 0.8."""
         shape = (n, *tail)
         if self.memmap_dir is None or n < self.memmap_min_rows or n * self._store_bytes <= self.ram_fraction * ram_available_bytes():
             return torch.empty(shape, dtype=dtype)
@@ -104,7 +105,13 @@ class TSDFDeposit(VoxelSource):
         self._n_files += 1
         npdt = {torch.int64: np.int64, torch.float16: np.float16, torch.float32: np.float32, torch.uint8: np.uint8}[dtype]
         path = os.path.join(self.memmap_dir, f"deposit_{os.getpid()}_{self._n_files}.bin")
-        return torch.from_numpy(np.memmap(path, dtype=npdt, mode="w+", shape=shape))
+        try:
+            return torch.from_numpy(np.memmap(path, dtype=npdt, mode="w+", shape=shape))
+        except OSError as e:  # shutil.disk_usage does not see a quota on a network volume, only the write does
+            raise RuntimeError(
+                f"TSDF deposit: cannot create the {n * self._store_bytes / (1 << 30):.1f} GiB memory-mapped store in {self.memmap_dir} ({e}); "
+                f"the RAM available to the process ({ram_available_bytes() / (1 << 30):.1f} GiB) is not enough either"
+            ) from e
 
     def close(self) -> None:
         """Release the stores and delete the memory-mapped files (also called when the job fails)."""
