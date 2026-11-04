@@ -44,6 +44,9 @@ def mesh_from_splats_dlnr(
     vpp_alpha: float = 0.4,
     vpp_texture_quantile: float = 0.5,
     min_voxel_weight: float = 0.0,
+    vram_fraction: float = 0.8,
+    fusion_manifest: dict | None = None,
+    budget_order: str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Extract a triangle mesh from a :class:`fvdb_reality_capture.GaussianSplat3d` using TSDF fusion from depth maps predicted from the Gaussian splat radiance field and the
@@ -146,6 +149,12 @@ def mesh_from_splats_dlnr(
             ``None`` (no gating for that view). When provided, masks are loaded per view during TSDF
             input generation to avoid allocating a large ``(C,1,H,W)`` tensor in memory.
 
+        vram_fraction (float): Share of the GPU memory available to the process that TSDF fusion may use; a view whose
+            integration would not fit is skipped (and reported) instead of running out of memory. ``0`` disables the check.
+        budget_order (str): ``"auto"``, ``"index"`` or ``"cost"``: integration order of the views under the memory budget.
+        fusion_manifest (dict | None): Filled in place with the per-view fusion decisions and the surface lost to skipped
+            views (see :func:`tsdf_from_splats_dlnr`).
+
     Returns:
         mesh_vertices (torch.Tensor): A ``(V, 3)``-shaped tensor of mesh vertices of the extracted mesh.
         mesh_faces (torch.Tensor): A ``(F, 3)``-shaped tensor of faces of the extracted mesh.
@@ -189,6 +198,9 @@ def mesh_from_splats_dlnr(
         use_absolute_baseline=use_absolute_baseline,
         show_progress=show_progress,
         num_workers=num_workers,
+        vram_fraction=vram_fraction,
+        fusion_manifest=fusion_manifest,
+        budget_order=budget_order,
     )
 
     print("Running marching cubes from TSDF...", flush=True)

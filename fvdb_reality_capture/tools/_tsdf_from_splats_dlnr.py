@@ -19,6 +19,7 @@ from fvdb_reality_capture.sfm_scene import SfmCache
 
 from ..enums import CameraModel
 from ._common import validate_camera_matrices_and_image_sizes, validate_pinhole_camera_models
+from ._tsdf_budget import FusionBudgetConfig, TSDFMemoryBudget
 
 
 def debug_plot(
@@ -895,6 +896,9 @@ def tsdf_from_splats_dlnr(
     vpp_alpha: float = 0.4,
     vpp_texture_quantile: float = 0.5,
     min_voxel_weight: float = 0.0,
+    vram_fraction: float = 0.8,
+    fusion_manifest: dict | None = None,
+    budget_order: str = "auto",
 ) -> tuple[Grid, torch.Tensor, torch.Tensor]:
     """
     Extract a Truncated Signed Distance Field (TSDF) from a `fvdb_reality_capture.GaussianSplat3d` using TSDF fusion from depth maps
@@ -991,6 +995,16 @@ def tsdf_from_splats_dlnr(
             reused across runs - a shared path silently reuses one scene's depths for another.
         fusion_foreground_mask_paths (list[str | None] | None): Optional per-view mask paths for
             streaming TSDF fusion gating. Each entry is either a mask image path or ``None``.
+        vram_fraction (float): Share of the GPU memory available to this process (free + already reserved, read with
+            ``torch.cuda.mem_get_info()`` at run time) that fusion may use. Before every view is integrated the number
+            of voxels it would allocate is estimated; a view whose integration (or whose effect on the final mesh
+            extraction) would not fit in the budget is SKIPPED instead of running out of memory. ``0`` disables the
+            check (previous behaviour). Skipping never fails the call: skipped views and the surface they would have
+            covered are reported in ``fusion_manifest`` and printed.
+        budget_order (str): Integration order when ``vram_fraction > 0``: ``"auto"`` (the given order if the scene fits the budget, else the
+            views with the fewest voxels first, so that what is lost is what only the most expensive views see), ``"index"`` or ``"cost"``.
+        fusion_manifest (dict | None): If given, filled in place with the per-view decisions, the budget parameters, a
+            summary and the surface lost to skipped views (see :class:`fvdb_reality_capture.tools._tsdf_budget.TSDFMemoryBudget`).
 
     Returns:
         accum_grid (Grid): The accumulated :class:`fvdb.Grid` representing the voxels in the TSDF volume.
@@ -1074,8 +1088,6 @@ def tsdf_from_splats_dlnr(
         vpp_texture_quantile=vpp_texture_quantile,
     )
     print("Done preparing TSDF inputs.")
-    dataloader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=False, num_workers=num_workers)
-
     device = model.device
     # The voxel size is set by dividing the truncation margin by the grid shell thickness.
     # This ensures that the truncation margin spans 'grid_shell_thickness' number of voxels,
@@ -1087,9 +1099,29 @@ def tsdf_from_splats_dlnr(
     weights = torch.zeros(accum_grid.num_voxels, device=device, dtype=dtype)
     colors = torch.zeros((accum_grid.num_voxels, model.num_channels), device=device, dtype=feature_dtype)
 
+    budget = None
+    if vram_fraction > 0 and torch.device(device).type == "cuda":
+        _state_bytes = 2 * torch.empty(0, dtype=dtype).element_size() + model.num_channels * torch.empty(0, dtype=feature_dtype).element_size()
+        budget = TSDFMemoryBudget(
+            FusionBudgetConfig(vram_fraction=vram_fraction, order=budget_order),
+            voxel_size=voxel_size,
+            truncation_margin=truncation_margin,
+            state_bytes_per_voxel=_state_bytes,
+            device=torch.device(device),
+            manifest=fusion_manifest,
+        )
+    # integration order: the given one, unless the scene does not fit the memory budget (then the cheapest views first)
+    order = budget.plan_order(dataset, camera_to_world_matrices, projection_matrices, dtype) if budget is not None else list(range(len(dataset)))
+    dataloader = torch.utils.data.DataLoader(
+        torch.utils.data.Subset(dataset, order) if order != list(range(len(dataset))) else dataset,
+        batch_size=1,
+        shuffle=False,
+        num_workers=num_workers,
+    )
     enumerator = tqdm.tqdm(dataloader, unit="imgs", desc="Extracting TSDF") if show_progress else dataloader
 
-    for i, tsdf_input in enumerate(enumerator):
+    for k, tsdf_input in enumerate(enumerator):
+        i = order[k]
         cam_to_world_matrix = camera_to_world_matrices[i].to(dtype=torch.float32, device=device)
         projection_matrix = projection_matrices[i].to(dtype=torch.float32, device=device)
 
@@ -1111,6 +1143,15 @@ def tsdf_from_splats_dlnr(
         # look like a library memory-management bug rather than bad input data.
         depth_image = torch.where(weight_image > 0, depth_image, torch.zeros_like(depth_image))
 
+        # Estimate the voxels this view would allocate BEFORE integrating it and skip it if it does not fit the memory
+        # budget (never wait for the out-of-memory error: the PyTorch allocator stays fragmented after it).
+        if budget is not None and not budget.admit(
+            i, accum_grid, depth_image.squeeze(0), weight_image.squeeze(0), projection_matrix, cam_to_world_matrix
+        ):
+            del rgb_image, depth_image, weight_image
+            torch.cuda.empty_cache()
+            continue
+
         # squeeze(0) drops the DataLoader collation dim; unsqueeze(0) then adds the
         # fvdb grid-batch dim (1 for a single Grid). fvdb-core expects batched
         # inputs: projection (B, 3, 3), cam-to-world (B, 4, 4), depth (B, H, W),
@@ -1126,6 +1167,7 @@ def tsdf_from_splats_dlnr(
             rgb_image.squeeze(0).to(device).unsqueeze(0),
             weight_image.squeeze(0).to(device).unsqueeze(0),
         )
+        n_union = accum_grid.num_voxels
 
         if show_progress:
             assert isinstance(enumerator, tqdm.tqdm)
@@ -1137,6 +1179,8 @@ def tsdf_from_splats_dlnr(
         colors = new_grid.inject_from(accum_grid, colors)
         weights = new_grid.inject_from(accum_grid, weights)
         accum_grid = new_grid
+        if budget is not None:
+            budget.record_integrated(n_union, accum_grid.num_voxels)
 
         # TSDF fusion is a bit of a torture case for the PyTorch memory allocator since
         # it progressively allocates bigger tensors which don't fit in the memory pool,
@@ -1162,5 +1206,12 @@ def tsdf_from_splats_dlnr(
     new_grid = accum_grid.pruned_grid(weights > min_voxel_weight)
     filter_tsdf = new_grid.inject_from(accum_grid, tsdf)
     filter_colors = new_grid.inject_from(accum_grid, colors)
+    if budget is not None:
+        budget.finalize(new_grid, filter_tsdf)
+        if not budget.manifest["summary"]["n_integrated"]:
+            raise RuntimeError(
+                f"TSDF fusion: no view fits in the GPU memory budget ({budget.cfg.vram_fraction:.0%} of the memory available to this process, "
+                f"{budget._cap() / (1 << 30):.1f} GiB): nothing to fuse. Free GPU memory, raise the fraction or use a larger voxel."
+            )
 
     return new_grid, filter_tsdf, filter_colors
