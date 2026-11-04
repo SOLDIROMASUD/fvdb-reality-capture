@@ -7,6 +7,8 @@ from fvdb.types import NumericMaxRank2, NumericMaxRank3
 from fvdb_reality_capture.radiance_fields.gaussian_splatting import GaussianSplat3d
 
 from ._common import validate_camera_matrices_and_image_sizes
+from ._tsdf_blocks import GridVoxelSource, extract_mesh_blocks, extraction_cap
+from ._tsdf_budget import FusionBudgetConfig
 from ._tsdf_from_splats_dlnr import tsdf_from_splats_dlnr
 
 
@@ -47,6 +49,8 @@ def mesh_from_splats_dlnr(
     vram_fraction: float = 0.8,
     fusion_manifest: dict | None = None,
     budget_order: str = "auto",
+    extract_blocks: str | int = "auto",
+    budget_enforce: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Extract a triangle mesh from a :class:`fvdb_reality_capture.GaussianSplat3d` using TSDF fusion from depth maps predicted from the Gaussian splat radiance field and the
@@ -152,6 +156,10 @@ def mesh_from_splats_dlnr(
         vram_fraction (float): Share of the GPU memory available to the process that TSDF fusion may use; a view whose
             integration would not fit is skipped (and reported) instead of running out of memory. ``0`` disables the check.
         budget_order (str): ``"auto"``, ``"index"`` or ``"cost"``: integration order of the views under the memory budget.
+        extract_blocks (str | int): ``"auto"`` (default): mesh the whole grid at once if that fits the memory budget (exactly as before) and in
+            blocks of voxels otherwise; ``"off"``: never in blocks; an integer N: always in blocks, at least N of them (tests). The block
+            size follows from the GPU memory available at run time. The mesh is the same set of vertices and faces either way.
+        budget_enforce (bool): ``False`` records the memory use of every view but never skips one (measurements).
         fusion_manifest (dict | None): Filled in place with the per-view fusion decisions and the surface lost to skipped
             views (see :func:`tsdf_from_splats_dlnr`).
 
@@ -201,8 +209,39 @@ def mesh_from_splats_dlnr(
         vram_fraction=vram_fraction,
         fusion_manifest=fusion_manifest,
         budget_order=budget_order,
+        blocked_extraction=str(extract_blocks) != "off",
+        budget_enforce=budget_enforce,
     )
 
+    if fusion_manifest is None:
+        fusion_manifest = {}
+    n_vox = int(accum_grid.num_voxels)
+    cfg = FusionBudgetConfig(vram_fraction=vram_fraction)
+    bytes_per_voxel = cfg.ext_bytes_per_voxel * cfg.ext_safety
+    forced = int(extract_blocks) if str(extract_blocks).isdigit() else None
+
+    def cap_fn() -> float:
+        return extraction_cap(vram_fraction, cfg.reserve_bytes)
+
+    # A grid whose whole-grid extraction fits the budget is meshed exactly as before; only a larger one is cut into blocks.
+    use_blocks = forced is not None or (str(extract_blocks) == "auto" and vram_fraction > 0 and n_vox * bytes_per_voxel > cap_fn())
+    if use_blocks:
+        print("Running marching cubes from TSDF in blocks...", flush=True)
+        mesh_vertices, mesh_faces, raw_colors = extract_mesh_blocks(
+            GridVoxelSource(accum_grid, tsdf, colors),
+            cap_fn,
+            bytes_per_voxel,
+            forced_blocks=forced,
+            manifest=fusion_manifest.setdefault("extraction", {}),
+        )
+        mesh_colors = raw_colors / 255.0
+        mesh_colors.clip_(min=0.0, max=1.0)
+        return mesh_vertices, mesh_faces, mesh_colors
+
+    fusion_manifest["extraction"] = dict(
+        mode="whole", n_voxels=n_vox, bytes_per_voxel=bytes_per_voxel, estimate_gib=n_vox * bytes_per_voxel / (1 << 30),
+        budget_gib=(cap_fn() / (1 << 30)) if vram_fraction > 0 else None,
+    )
     print("Running marching cubes from TSDF...", flush=True)
     mesh_vertices, mesh_faces, _ = accum_grid.marching_cubes(tsdf, 0.0)
     print("Sampling mesh vertex colors...", flush=True)

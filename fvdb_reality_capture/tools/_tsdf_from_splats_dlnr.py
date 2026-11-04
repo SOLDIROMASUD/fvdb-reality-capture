@@ -899,6 +899,8 @@ def tsdf_from_splats_dlnr(
     vram_fraction: float = 0.8,
     fusion_manifest: dict | None = None,
     budget_order: str = "auto",
+    blocked_extraction: bool = False,
+    budget_enforce: bool = True,
 ) -> tuple[Grid, torch.Tensor, torch.Tensor]:
     """
     Extract a Truncated Signed Distance Field (TSDF) from a `fvdb_reality_capture.GaussianSplat3d` using TSDF fusion from depth maps
@@ -1003,6 +1005,9 @@ def tsdf_from_splats_dlnr(
             covered are reported in ``fusion_manifest`` and printed.
         budget_order (str): Integration order when ``vram_fraction > 0``: ``"auto"`` (the given order if the scene fits the budget, else the
             views with the fewest voxels first, so that what is lost is what only the most expensive views see), ``"index"`` or ``"cost"``.
+        blocked_extraction (bool): The mesh will be extracted in blocks of voxels, so the persistent voxels are limited by the accumulation in GPU
+            memory and not by the extraction of the whole grid.
+        budget_enforce (bool): ``False`` records the memory use of every view but never skips one (measurements).
         fusion_manifest (dict | None): If given, filled in place with the per-view decisions, the budget parameters, a
             summary and the surface lost to skipped views (see :class:`fvdb_reality_capture.tools._tsdf_budget.TSDFMemoryBudget`).
 
@@ -1103,7 +1108,7 @@ def tsdf_from_splats_dlnr(
     if vram_fraction > 0 and torch.device(device).type == "cuda":
         _state_bytes = 2 * torch.empty(0, dtype=dtype).element_size() + model.num_channels * torch.empty(0, dtype=feature_dtype).element_size()
         budget = TSDFMemoryBudget(
-            FusionBudgetConfig(vram_fraction=vram_fraction, order=budget_order),
+            FusionBudgetConfig(vram_fraction=vram_fraction, order=budget_order, blocked_extraction=blocked_extraction, enforce=budget_enforce),
             voxel_size=voxel_size,
             truncation_margin=truncation_margin,
             state_bytes_per_voxel=_state_bytes,

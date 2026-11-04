@@ -74,6 +74,11 @@ class FusionBudgetConfig:
     reserve_bytes: int = int(1.5 * _GIB)  # headroom for the estimate itself and the per-view tensors
     persist_ratio: float = 0.5  # persistent / allocated voxels of a view after pruning (measured 0.52); raised online
     top_zones: int = 25
+    blocked_extraction: bool = False  # the mesh is extracted in blocks: persistent voxels are limited by the accumulation, not by marching cubes
+    persist_bytes_per_voxel: float = 30.0  # GPU bytes per persistent voxel (grid + tsdf + weight + colour) kept between views
+    persist_safety: float = 1.2
+    min_block_bytes: int = int(2 * _GIB)  # room that one extraction block needs on top of the accumulated volume
+    enforce: bool = True  # False: record the memory of every view but never skip one (measurements)
 
 
 class TSDFMemoryBudget:
@@ -141,6 +146,9 @@ class TSDFMemoryBudget:
         return self.cfg.vram_fraction * avail - self.cfg.reserve_bytes
 
     def _v_cap_ext(self, cap: float) -> float:
+        """Persistent voxels the final extraction can handle: the whole grid at once, or (blocked extraction) the accumulated volume plus one block."""
+        if self.cfg.blocked_extraction:
+            return max(0.0, (cap - self.base_reserved - self.cfg.min_block_bytes) / (self.cfg.persist_bytes_per_voxel * self.cfg.persist_safety))
         return max(0.0, (cap - self.base_reserved) / (self.cfg.ext_bytes_per_voxel * self.cfg.ext_safety))
 
     # ----------------------------------------------------------------------------------------------- estimate
@@ -267,12 +275,12 @@ class TSDFMemoryBudget:
             v_after_est=v_after,
             v_cap_extraction=v_cap,
         )
-        if pred_int > cap:
+        if pred_int > cap and self.cfg.enforce:
             rec.update(
                 decision="skipped",
                 reason=f"integration peak {pred_int / _GIB:.1f} GiB (union {u_est / 1e6:.0f} M voxels) exceeds the budget {cap / _GIB:.1f} GiB",
             )
-        elif v_after > v_cap:
+        elif v_after > v_cap and self.cfg.enforce:
             rec.update(
                 decision="skipped",
                 reason=f"persistent voxels after this view ~{v_after / 1e6:.0f} M exceed the extraction budget {v_cap / 1e6:.0f} M voxels",
@@ -313,7 +321,16 @@ class TSDFMemoryBudget:
             return
         peak = torch.cuda.max_memory_reserved(self.device)
         self._peak_reserved = max(self._peak_reserved, peak)
-        rec.update(v_union=int(v_union), v_state_after=int(v_state_after), peak_reserved_gib=peak / _GIB)
+        rec.update(
+            v_union=int(v_union), v_state_after=int(v_state_after), peak_reserved_gib=peak / _GIB,
+            peak_alloc_gib=torch.cuda.max_memory_allocated(self.device) / _GIB, alloc_after_gib=torch.cuda.memory_allocated(self.device) / _GIB,
+        )
+        if not self.cfg.enforce:
+            print(
+                f"[FUSION-TRACE] view {rec['view']}: union {v_union:,} persistent {v_state_after:,} peak_alloc {rec['peak_alloc_gib']:.2f} GiB "
+                f"peak_reserved {peak / _GIB:.2f} GiB alloc_after {rec['alloc_after_gib']:.2f} GiB predicted {rec.get('pred_peak_gib', 0):.2f} GiB",
+                flush=True,
+            )
         # Calibrate the per-voxel integration cost from the GROWTH of the peak between two large unions: at small unions a fixed
         # per-view overhead (tens of MB to ~1 GiB) would be mistaken for a per-voxel cost. Only ever raised.
         if v_union >= 20_000_000:
