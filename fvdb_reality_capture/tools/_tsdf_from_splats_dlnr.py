@@ -901,6 +901,7 @@ def tsdf_from_splats_dlnr(
     budget_order: str = "auto",
     blocked_extraction: bool = False,
     budget_enforce: bool = True,
+    accumulate: str = "gpu",
 ) -> tuple[Grid, torch.Tensor, torch.Tensor]:
     """
     Extract a Truncated Signed Distance Field (TSDF) from a `fvdb_reality_capture.GaussianSplat3d` using TSDF fusion from depth maps
@@ -1008,6 +1009,9 @@ def tsdf_from_splats_dlnr(
         blocked_extraction (bool): The mesh will be extracted in blocks of voxels, so the persistent voxels are limited by the accumulation in GPU
             memory and not by the extraction of the whole grid.
         budget_enforce (bool): ``False`` records the memory use of every view but never skips one (measurements).
+        accumulate (str): ``"gpu"`` (default): the fused volume lives in GPU memory. ``"deposit"``: it lives in CPU memory (or memory-mapped files in
+            the folder given by the environment variable ``TEST_TSDF_DEPOSIT_DIR``) and only the window of each view goes to the GPU
+            (see ``_tsdf_deposit``). In that mode the function returns ``(deposit, None, None)``, ``deposit`` being a ``VoxelSource`` to mesh in blocks.
         fusion_manifest (dict | None): If given, filled in place with the per-view decisions, the budget parameters, a
             summary and the surface lost to skipped views (see :class:`fvdb_reality_capture.tools._tsdf_budget.TSDFMemoryBudget`).
 
@@ -1115,8 +1119,19 @@ def tsdf_from_splats_dlnr(
             device=torch.device(device),
             manifest=fusion_manifest,
         )
+    deposit = None
+    if accumulate == "deposit":
+        import os as _os_dep
+
+        from ._tsdf_deposit import TSDFDeposit
+
+        deposit = TSDFDeposit(voxel_size, truncation_margin, device, dtype, model.num_channels, memmap_dir=_os_dep.environ.get("TEST_TSDF_DEPOSIT_DIR") or None)
     # integration order: the given one, unless the scene does not fit the memory budget (then the cheapest views first)
-    order = budget.plan_order(dataset, camera_to_world_matrices, projection_matrices, dtype) if budget is not None else list(range(len(dataset)))
+    order = (
+        budget.plan_order(dataset, camera_to_world_matrices, projection_matrices, dtype)
+        if budget is not None and deposit is None
+        else list(range(len(dataset)))
+    )
     dataloader = torch.utils.data.DataLoader(
         torch.utils.data.Subset(dataset, order) if order != list(range(len(dataset))) else dataset,
         batch_size=1,
@@ -1150,10 +1165,45 @@ def tsdf_from_splats_dlnr(
 
         # Estimate the voxels this view would allocate BEFORE integrating it and skip it if it does not fit the memory
         # budget (never wait for the out-of-memory error: the PyTorch allocator stays fragmented after it).
-        if budget is not None and not budget.admit(
+        if deposit is None and budget is not None and not budget.admit(
             i, accum_grid, depth_image.squeeze(0), weight_image.squeeze(0), projection_matrix, cam_to_world_matrix
         ):
             del rgb_image, depth_image, weight_image
+            torch.cuda.empty_cache()
+            continue
+
+        if deposit is not None:
+            torch.cuda.reset_peak_memory_stats()
+            ib, is_ = deposit.window(depth_image.squeeze(0), weight_image.squeeze(0), projection_matrix, cam_to_world_matrix)
+            n_w = int(ib.shape[0] + is_.shape[0])
+            rec = dict(view=int(i), window=n_w, deposit_voxels=deposit.num_voxels)
+            skip = False
+            if budget is not None:
+                alloc = budget.view_cost(depth_image.squeeze(0), weight_image.squeeze(0), projection_matrix, cam_to_world_matrix)
+                cap = budget._cap()
+                pred = budget.base_reserved + budget.int_bpv * budget.cfg.int_safety * (n_w + alloc)
+                rec.update(alloc=alloc, pred_peak_gib=pred / (1 << 30), cap_gib=cap / (1 << 30))
+                skip = pred > cap and budget.cfg.enforce
+            if skip:
+                rec.update(decision="skipped", reason=f"window {n_w:,} + allocation {alloc:,} voxels: predicted peak {pred / (1 << 30):.1f} GiB exceeds the budget {cap / (1 << 30):.1f} GiB")
+                budget.manifest["views"].append(rec)
+                budget.manifest["warnings"].append(f"view {i} SKIPPED: {rec['reason']}")
+                print(f"[FUSION-BUDGET] view {i} SKIPPED: {rec['reason']}", flush=True)
+            else:
+                rec.update(deposit.integrate(
+                    ib, is_, projection_matrix.to(dtype).unsqueeze(0), cam_to_world_matrix.to(dtype).unsqueeze(0),
+                    depth_image.squeeze(0).to(device), rgb_image.squeeze(0).to(device), weight_image.squeeze(0).to(device),
+                ))
+                rec.update(decision="integrated", peak_alloc_gib=torch.cuda.max_memory_allocated() / (1 << 30), deposit_gib=deposit.nbytes() / (1 << 30))
+                if budget is not None:
+                    budget.manifest["views"].append(rec)
+                print(
+                    f"[DEPOSIT] view {i}: window {n_w:,} union {rec['union']:,} new {rec['new']:,} deposit {deposit.num_voxels:,} ({rec['deposit_gib']:.2f} GiB) "
+                    f"GPU peak {rec['peak_alloc_gib']:.2f} GiB {rec['seconds']:.1f} s",
+                    flush=True,
+                )
+            del rgb_image, depth_image, weight_image
+            torch.cuda.synchronize()
             torch.cuda.empty_cache()
             continue
 
@@ -1194,6 +1244,22 @@ def tsdf_from_splats_dlnr(
         del rgb_image, depth_image, weight_image
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+
+    if deposit is not None:
+        deposit.finalize(min_voxel_weight)
+        if budget is not None:
+            views = budget.manifest["views"]
+            integrated = [r for r in views if r.get("decision") == "integrated"]
+            budget.manifest["summary"] = dict(
+                n_views=len(views), n_integrated=len(integrated), n_skipped=len(views) - len(integrated),
+                skipped_views=[r["view"] for r in views if r.get("decision") == "skipped"], voxels_final=deposit.num_voxels,
+                deposit_gib=deposit.nbytes() / (1 << 30), deposit=dict(deposit.stats),
+                max_window=max((r["window"] for r in views), default=0), max_union=max((r.get("union", 0) for r in views), default=0),
+                max_peak_alloc_gib=max((r.get("peak_alloc_gib", 0) for r in views), default=0),
+            )
+            if not integrated:
+                raise RuntimeError("TSDF fusion: no view fits in the GPU memory budget: nothing to fuse.")
+        return deposit, None, None
 
     # After integrating all the images, we prune the grid to remove empty voxels which have no weights.
     # This is done to reduce the size of the grid and speed up the marching cubes algorithm

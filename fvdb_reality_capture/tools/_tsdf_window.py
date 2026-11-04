@@ -12,7 +12,9 @@ does not allocate it* (a voxel in front of the surface gets tsdf = +1: the free-
 voxels that satisfy the predicate, not the set the view allocates.
 
 The kernel computes in float32 on matrices that were cast to the dtype of the tsdf (fp16) first; the same casts are applied here, and ``slack``
-widens the depth test so the window is a superset of what the kernel modifies (the kernel repeats its exact test on every voxel it is given).
+widens the depth test so the window is a superset of what the kernel modifies (the kernel repeats its exact test on every voxel it is given). ``pixel_slack`` also accepts a voxel when a pixel up to that many
+pixels away satisfies the test: the kernel places the voxel centre in double precision and truncates to a pixel, so a centre that falls
+right on a pixel edge can land one pixel away from where float32 puts it (seen in the first bit-for-bit check: 2-5 voxels in 4 M).
 """
 
 import torch
@@ -30,6 +32,7 @@ def update_mask(
     voxel_size: float,
     margin: float,
     slack: float = 0.0,
+    pixel_slack: int = 0,
     dtype: torch.dtype = torch.float16,
     chunk: int = 16_000_000,
 ) -> torch.Tensor:
@@ -54,6 +57,12 @@ def update_mask(
         px = torch.trunc(uvw[:, 0] / den).long()
         py = torch.trunc(uvw[:, 1] / den).long()
         vis = (z > 0) & (px >= 0) & (px < W) & (py >= 0) & (py < H)
-        pxc, pyc = px.clamp(0, W - 1), py.clamp(0, H - 1)
-        out[s:s + chunk] = vis & (d_img[pyc, pxc] - z > -m) & (w_img[pyc, pxc] > 0)
+        ok = torch.zeros_like(vis)
+        for dy in range(-pixel_slack, pixel_slack + 1):
+            for dx in range(-pixel_slack, pixel_slack + 1):
+                qx, qy = px + dx, py + dy
+                inside = (qx >= 0) & (qx < W) & (qy >= 0) & (qy < H)
+                qxc, qyc = qx.clamp(0, W - 1), qy.clamp(0, H - 1)
+                ok |= inside & (d_img[qyc, qxc] - z > -m) & (w_img[qyc, qxc] > 0)
+        out[s:s + chunk] = (z > 0) & ok if pixel_slack else vis & ok
     return out
