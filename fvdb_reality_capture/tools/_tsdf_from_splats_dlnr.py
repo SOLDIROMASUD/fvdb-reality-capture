@@ -5,7 +5,6 @@ import pathlib
 import tempfile
 
 import numpy as np
-import os
 import time
 
 import torch
@@ -127,6 +126,7 @@ class TSDFInputDataset(torch.utils.data.Dataset):
         vpp_density: float = 0.0,
         vpp_alpha: float = 0.4,
         vpp_texture_quantile: float = 0.5,
+        precision_weight: float = 4.0,
     ):
         """
         Create a TSDFInputDataset by precomputing and caching the RGB images, depths, and weights for TSDF fusion.
@@ -154,6 +154,9 @@ class TSDFInputDataset(torch.utils.data.Dataset):
             show_progress (bool): Whether to show a progress bar (default is True).
             fusion_foreground_mask_paths (list[str | None] | None): Optional per-view mask paths used for
                 streaming foreground gating. Each entry is either a mask image path or None.
+            precision_weight (float): Power p of the per-pixel precision weight (Zref / Z)^p, clamped to
+                [0, 1], where Zref is the view's reference depth. Stereo depth error grows with depth, so
+                pixels farther than the reference count less in the fusion. 0 disables it (binary weights).
         """
         if not cache_path.exists():
             cache_path.mkdir(parents=True, exist_ok=True)
@@ -174,6 +177,7 @@ class TSDFInputDataset(torch.utils.data.Dataset):
         self.vpp_density = vpp_density
         self.vpp_alpha = vpp_alpha
         self.vpp_texture_quantile = vpp_texture_quantile
+        self.precision_weight = float(precision_weight)
         self.fusion_foreground_mask_paths = fusion_foreground_mask_paths
         # Per-view reference depth for the baseline (None -> mean rendered depth, the upstream rule)
         self.fusion_reference_depths = None if fusion_reference_depths is None else [float(v) for v in fusion_reference_depths]
@@ -442,9 +446,9 @@ class TSDFInputDataset(torch.utils.data.Dataset):
                 out_filename=save_debug_images_to,
             )
 
-        # Precision weighting (TEST_TSDF_PRECISION_WEIGHT = power): w = (Zref/Z)^power in [0,1] with Zref the
-        # view's reference depth (SfM median when TEST_TSDF_DEPTH_REF=sfm, else the rendered mean).
-        _pw = float(os.environ.get("TEST_TSDF_PRECISION_WEIGHT", "0") or 0)
+        # Precision weighting: w = (Zref/Z)^precision_weight in [0,1] with Zref the view's reference
+        # depth (SfM median when fusion_reference_depths is given, else the rendered mean).
+        _pw = self.precision_weight
         if _pw > 0:
             _zref = float(self._current_ref_depth) if getattr(self, "_current_ref_depth", None) else float(baseline / self.baseline_fraction_of_depth_or_absolute)
             _w = (_zref / depth.clamp(min=1e-6)).clamp(max=1.0) ** _pw
@@ -856,6 +860,7 @@ def tsdf_from_splats_dlnr(
     vpp_density: float = 0.0,
     vpp_alpha: float = 0.4,
     vpp_texture_quantile: float = 0.5,
+    precision_weight: float = 4.0,
     min_voxel_weight: float = 0.0,
     vram_fraction: float = 0.8,
     fusion_manifest: dict | None = None,
@@ -978,6 +983,9 @@ def tsdf_from_splats_dlnr(
             the caller closes it (``deposit.close()`` deletes the memory-mapped files).
         view_names (list[str] | None): Image name of each view, for the fusion manifest.
         images_info (dict | None): Images analysed and images not considered (see the manifest schema), copied into the fusion manifest.
+        precision_weight (float): Power p of the per-pixel precision weight (Zref / Z)^p, clamped to
+            [0, 1], where Zref is the view's reference depth: farther pixels, whose stereo depth is less
+            precise, count less in the fusion. Default 4.0; 0 disables it (binary weights).
         work_dir (str | None): Folder for the memory-mapped files of the deposit (the job's working folder).
         fusion_manifest (dict | None): If given, filled in place with the per-view decisions, the budget parameters, a
             summary and the surface lost to skipped views (see :class:`fvdb_reality_capture.tools._tsdf_budget.TSDFMemoryBudget`).
@@ -1062,6 +1070,7 @@ def tsdf_from_splats_dlnr(
         vpp_density=vpp_density,
         vpp_alpha=vpp_alpha,
         vpp_texture_quantile=vpp_texture_quantile,
+        precision_weight=precision_weight,
     )
     print("Done preparing TSDF inputs.")
     device = model.device
@@ -1086,11 +1095,9 @@ def tsdf_from_splats_dlnr(
             device=torch.device(device),
             manifest=fusion_manifest,
         )
-    import os as _os_dep
-
     from ._tsdf_deposit import TSDFDeposit, ram_available_bytes
 
-    _work = work_dir or _os_dep.environ.get("TEST_TSDF_DEPOSIT_DIR") or None
+    _work = work_dir or None
     _man = fusion_manifest if fusion_manifest is not None else {}
     acc = _man.setdefault("accumulation", {})
 

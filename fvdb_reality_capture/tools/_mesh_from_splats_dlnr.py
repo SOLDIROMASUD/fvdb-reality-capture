@@ -45,6 +45,7 @@ def mesh_from_splats_dlnr(
     vpp_density: float = 0.0,
     vpp_alpha: float = 0.4,
     vpp_texture_quantile: float = 0.5,
+    precision_weight: float = 4.0,
     min_voxel_weight: float = 0.0,
     vram_fraction: float = 0.8,
     fusion_manifest: dict | None = None,
@@ -151,6 +152,9 @@ def mesh_from_splats_dlnr(
             splat's own rendered depth. Where the two differ by more than this fraction, the
             rendered depth is fused instead of dropping the pixel, which fills the holes stereo
             matching leaves on untextured surfaces. 0 disables the fallback.
+        precision_weight (float): Power p of the per-pixel precision weight (Zref / Z)^p, clamped to
+            [0, 1], where Zref is the view's reference depth: farther pixels, whose stereo depth is less
+            precise, count less in the fusion. Default 4.0; 0 disables it (binary weights).
         fusion_foreground_mask_paths (list[str | None] | None): Optional per-view mask paths for
             streaming TSDF fusion gating. Each entry is either a filesystem path to a mask image or
             ``None`` (no gating for that view). When provided, masks are loaded per view during TSDF
@@ -207,6 +211,7 @@ def mesh_from_splats_dlnr(
         vpp_density=vpp_density,
         vpp_alpha=vpp_alpha,
         vpp_texture_quantile=vpp_texture_quantile,
+        precision_weight=precision_weight,
         min_voxel_weight=min_voxel_weight,
         use_absolute_baseline=use_absolute_baseline,
         show_progress=show_progress,
