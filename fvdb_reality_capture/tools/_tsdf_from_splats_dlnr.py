@@ -311,7 +311,6 @@ class TSDFInputDataset(torch.utils.data.Dataset):
             or self.rendered_depth_fallback > 0.0
             or self.warm_start_from_render
             or self.vpp_density > 0.0
-            or float(os.environ.get("TEST_TSDF_AGREE_RENDER", "0") or 0) > 0
         )
         rendered_depth, rendered_alpha = (
             self.render_reference_depth(
@@ -325,7 +324,6 @@ class TSDFInputDataset(torch.utils.data.Dataset):
             if need_rendered
             else (None, None)
         )
-        self._vpp_alpha_map = rendered_alpha
 
         if not self.use_absolute_baseline and self._current_ref_depth is not None and self._current_ref_depth > 0:
             # reference depth from the SfM points this view sees: independent of how the splat fills
@@ -382,20 +380,6 @@ class TSDFInputDataset(torch.utils.data.Dataset):
 
         # Create masks using the near and far values
         near_far_mask = (depth > near) & (depth < far)
-        # Grazing-angle gate (TEST_TSDF_GRAZING = minimum |cos| between view ray and surface normal).
-        _graz = float(os.environ.get("TEST_TSDF_GRAZING", "0") or 0)
-        if _graz > 0:
-            _d = depth.reshape(image_height, image_width).float()
-            _fx = float(projection_matrix[0, 0]); _fy = float(projection_matrix[1, 1]); _cx = float(projection_matrix[0, 2]); _cy = float(projection_matrix[1, 2])
-            _v, _u = torch.meshgrid(torch.arange(image_height, device=_d.device, dtype=torch.float32), torch.arange(image_width, device=_d.device, dtype=torch.float32), indexing="ij")
-            _X = torch.stack([(_u - _cx) / _fx * _d, (_v - _cy) / _fy * _d, _d], dim=-1)   # camera-space points
-            _dx = torch.zeros_like(_X); _dy = torch.zeros_like(_X)
-            _dx[:, 1:-1] = (_X[:, 2:] - _X[:, :-2]) / 2; _dy[1:-1, :] = (_X[2:, :] - _X[:-2, :]) / 2
-            _n = torch.cross(_dx, _dy, dim=-1); _n = _n / _n.norm(dim=-1, keepdim=True).clamp_min(1e-9)
-            _ray = _X / _X.norm(dim=-1, keepdim=True).clamp_min(1e-9)
-            _cos = (_n * _ray).sum(-1).abs()
-            _ok = (_cos >= _graz) & torch.isfinite(_cos)
-            near_far_mask = near_far_mask & _ok.reshape(near_far_mask.shape)
 
         # The final weights are a combination of the near/far mask and the occlusion mask
         if alpha_mask is not None:
@@ -425,8 +409,7 @@ class TSDFInputDataset(torch.utils.data.Dataset):
             trust_dlnr = weights & agrees
             # The splat's depth is only usable where the splat actually has a surface and that
             # surface is inside the band we are fusing.
-            _fb_alpha = float(os.environ.get("TEST_TSDF_FALLBACK_ALPHA", "0") or 0) or self.alpha_threshold
-            splat_has_surface = (rendered_a > _fb_alpha) & (rendered > near) & (rendered < far)
+            splat_has_surface = (rendered_a > self.alpha_threshold) & (rendered > near) & (rendered < far)
 
             depth = torch.where(trust_dlnr, depth, rendered)
             weights = trust_dlnr | splat_has_surface
@@ -459,17 +442,6 @@ class TSDFInputDataset(torch.utils.data.Dataset):
                 out_filename=save_debug_images_to,
             )
 
-        # Agreement substitution (TEST_TSDF_AGREE_RENDER = k voxels): DLNR validates, the render supplies the value.
-        _agree_k = float(os.environ.get("TEST_TSDF_AGREE_RENDER", "0") or 0)
-        if _agree_k > 0 and rendered_depth is not None:
-            _vox = float(os.environ.get("TEST_MESH_VOXEL", "0.0125"))
-            _r = rendered_depth.reshape(depth.shape); _ra = rendered_alpha.reshape(depth.shape)
-            _ok = (weights.to(torch.bool)) & (_ra > 0.5) & ((depth - _r).abs() <= _agree_k * _vox)
-            if os.environ.get("TEST_TSDF_AGREE_MODE", "sub") == "avg":
-                depth = torch.where(_ok, 0.5 * (_r + depth), depth)
-            else:
-                depth = torch.where(_ok, _r, depth)
-            self._agree_stats = (int(_ok.sum()), int(weights.to(torch.bool).sum()))
         # Precision weighting (TEST_TSDF_PRECISION_WEIGHT = power): w = (Zref/Z)^power in [0,1] with Zref the
         # view's reference depth (SfM median when TEST_TSDF_DEPTH_REF=sfm, else the rendered mean).
         _pw = float(os.environ.get("TEST_TSDF_PRECISION_WEIGHT", "0") or 0)
@@ -682,19 +654,6 @@ class TSDFInputDataset(torch.utils.data.Dataset):
         usable = (
             torch.isfinite(disparity) & (disparity > 0) & (x_right >= 0) & (x_right < w)
         )
-        _vpp_alpha = float(os.environ.get("TEST_TSDF_VPP_ALPHA", "0") or 0)
-        if _vpp_alpha > 0 and getattr(self, "_vpp_alpha_map", None) is not None:
-            usable = usable & (self._vpp_alpha_map.reshape(h, w) > _vpp_alpha)
-        _vpp_dg = float(os.environ.get("TEST_TSDF_VPP_DEPTHGRAD", "0") or 0)
-        if _vpp_dg > 0:
-            d = init_depth
-            gx = torch.zeros_like(d); gy = torch.zeros_like(d)
-            gx[:, 1:-1] = (d[:, 2:] - d[:, :-2]).abs() / 2; gy[1:-1, :] = (d[2:, :] - d[:-2, :]).abs() / 2
-            rel = torch.maximum(gx, gy) / d.clamp(min=1e-6)
-            # dilate the edge mask by 3 px so the pattern keeps clear of silhouettes
-            edge = (rel > _vpp_dg).float()[None, None]
-            edge = torch.nn.functional.max_pool2d(edge, kernel_size=7, stride=1, padding=3)[0, 0] > 0
-            usable = usable & ~edge
         if not bool(usable.any()):
             return image_l, image_r
 
