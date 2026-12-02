@@ -142,6 +142,9 @@ class SfmDataset(torch.utils.data.Dataset, Iterable):
                 raster_np = cv2.cvtColor(raster_np, cv2.COLOR_BGR2RGB)
             raster = torch.from_numpy(raster_np)
 
+        # 16-bit photos to 8-bit like cv2: the training divides images by 255
+        if not is_mask and raster.dtype == torch.uint16:
+            raster = (raster.to(torch.int32) >> 8).to(torch.uint8)
         if not is_mask and raster.ndim == 2:
             raster = raster[:, :, None]
         return raster.contiguous()
