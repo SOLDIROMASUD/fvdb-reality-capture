@@ -455,7 +455,7 @@ class SfmDataset(torch.utils.data.Dataset, Iterable):
             depths = depths[selector]
             median_depth = np.median(depths)
             data["median_depth"] = torch.tensor(median_depth).float()
-            data["sparse_depth_uv"] = torch.from_numpy(points).float()
+            data["sparse_depth_uv"] = torch.from_numpy(points)
             data["sparse_depth"] = torch.from_numpy(depths).float()
 
         for attr_name in self._load_attributes:
