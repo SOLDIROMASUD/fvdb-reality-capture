@@ -256,6 +256,13 @@ class GaussianSplatReconstructionConfig:
     Default: ``0.0`` (no sparse depth loss).
     """
 
+    sparse_alpha_reg: float = 0.0
+    """
+    Weight for an opacity term at the sparse depth pixels: ``mean(1 - alpha)`` over the pixels of the SfM points
+    visible in the image. SfM points lie on opaque surfaces by construction, and the sparse depth loss compares
+    ``depth / alpha``, which a faint layer at the right depth satisfies without rendering a surface. Default: ``0.0``.
+    """
+
     dense_depth_attribute: str | None = None
     """
     Name of a :class:`~fvdb_reality_capture.sfm_scene.DepthMapAttribute` registered on the scene to use as a
@@ -1505,6 +1512,8 @@ class GaussianSplatReconstruction:
 
                             depth_loss = nnf.l1_loss(pred_depth, sparse_depth) * self.config.sparse_depth_reg
                             loss = loss + depth_loss
+                            if self.config.sparse_alpha_reg > 0.0:
+                                loss = loss + (1.0 - alpha_uv).mean() * self.config.sparse_alpha_reg
                     else:
                         depth_loss = 0.0
 
