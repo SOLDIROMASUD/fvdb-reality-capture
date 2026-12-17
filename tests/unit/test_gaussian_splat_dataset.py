@@ -88,6 +88,37 @@ class GaussianSplatDatasetTests(unittest.TestCase):
         self.assertEqual(int(datum["camera_model"]), int(CameraModel.OPENCV_RADTAN_5))
         np.testing.assert_allclose(datum["distortion_coeffs"].numpy(), _packed_radtan5_coeffs())
 
+    def test_decode_image_reads_16_bit_photos_as_8_bit(self):
+        image = np.linspace(0, 255, 8 * 10 * 3).astype(np.uint8).reshape(8, 10, 3)
+        path_8_bit, path_16_bit = self.root / "photo_8.png", self.root / "photo_16.png"
+        self.assertTrue(cv2.imwrite(str(path_8_bit), image))
+        self.assertTrue(cv2.imwrite(str(path_16_bit), image.astype(np.uint16) * 257))
+
+        decoded_8_bit = SfmDataset._decode_image(str(path_8_bit))
+        decoded_16_bit = SfmDataset._decode_image(str(path_16_bit))
+
+        self.assertEqual(decoded_16_bit.dtype, torch.uint8)
+        self.assertTrue(torch.equal(decoded_16_bit, decoded_8_bit))
+
+    def test_sparse_depth_pixels_stay_inside_the_image(self):
+        scene, camera_metadata = self._make_scene()
+        # float64 pixels a hair inside the right and bottom borders, which float32 rounds up onto the border
+        width, height = camera_metadata.width, camera_metadata.height
+        offsets = np.linspace(1e-9, 4e-7, 100)
+        u = np.concatenate([width - offsets, np.full_like(offsets, 3.0)])
+        v = np.concatenate([np.full_like(offsets, 2.0), height - offsets])
+        fx, fy, cx, cy = camera_metadata.fx, camera_metadata.fy, camera_metadata.cx, camera_metadata.cy
+        points = np.stack([(u - cx) / fx, (v - cy) / fy, np.ones_like(u)], axis=1)  # depth 1, identity pose
+        scene._points = points  # float64, as after the scene transforms
+        scene.images[0]._point_indices = np.arange(len(points))
+
+        datum = SfmDataset(scene, return_visible_points=True)[0]
+
+        pixels = datum["sparse_depth_uv"].to(torch.int32)
+        self.assertGreater(len(pixels), 0)
+        self.assertTrue(torch.all(pixels[:, 0] < width))
+        self.assertTrue(torch.all(pixels[:, 1] < height))
+
     def test_dataset_distortion_coeffs_do_not_alias_camera_metadata(self):
         scene, camera_metadata = self._make_scene()
 

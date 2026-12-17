@@ -11,7 +11,6 @@ import numpy as np
 import torch
 import tqdm
 from fvdb.types import NumericMaxRank1, to_VecNf
-from scipy.spatial import ConvexHull
 
 from fvdb_reality_capture.sfm_scene import SfmCache, SfmPosedImageMetadata, SfmScene
 
@@ -21,6 +20,44 @@ from .base_transform import BaseTransform, transform
 def _is_real_number(value) -> bool:
     """Return whether ``value`` is a real int or float (numpy scalars included), excluding ``bool``."""
     return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, (bool, np.bool_))
+
+
+def _existing_mask_fingerprint(input_scene: SfmScene) -> str:
+    """Short hash of (path, size, mtime) of every existing per-image mask, '' when there are none."""
+    import hashlib
+    h = hashlib.sha1(); any_mask = False
+    for image_meta in input_scene.images:
+        mask_path = getattr(image_meta, "mask_path", None)
+        if mask_path and os.path.exists(mask_path):
+            st = os.stat(mask_path); any_mask = True
+            h.update(f"{mask_path}:{st.st_size}:{int(st.st_mtime)}".encode())
+        else:
+            h.update(b"none")
+    return h.hexdigest()[:10] if any_mask else ""
+
+
+def _pixels_whose_ray_hits_box(
+    camera_to_world: np.ndarray, projection_matrix: np.ndarray, width: int, height: int, bbox: np.ndarray
+) -> np.ndarray:
+    """
+    Boolean mask [height, width] of the pixels whose viewing ray (in front of the camera) crosses ``bbox``.
+
+    The rays are intersected with the box directly (slab test) instead of projecting its corners: a corner
+    behind the camera projects mirrored, so for a camera inside the box (interiors, orbits close to the subject)
+    the projected corners no longer bound the box and large parts of the image were wrongly masked out.
+    """
+    pixel_u, pixel_v = np.meshgrid(np.arange(width), np.arange(height), indexing="xy")
+    pixels_homogeneous = np.stack([pixel_u, pixel_v, np.ones_like(pixel_u)], axis=-1).astype(np.float64)
+    ray_directions_cam = pixels_homogeneous @ np.linalg.inv(projection_matrix).T  # [height, width, 3], z = 1
+    ray_directions = ray_directions_cam @ camera_to_world[:3, :3].T  # rotation only, directions in world space
+    ray_directions[ray_directions == 0.0] = 1e-12  # rays parallel to a slab: avoid dividing by zero
+    origin = camera_to_world[:3, 3]
+
+    t_min_plane = (bbox[:3] - origin) / ray_directions
+    t_max_plane = (bbox[3:] - origin) / ray_directions
+    t_enter = np.minimum(t_min_plane, t_max_plane).max(axis=-1)
+    t_exit = np.maximum(t_min_plane, t_max_plane).min(axis=-1)
+    return (t_exit > 0.0) & (t_exit >= t_enter)
 
 
 def _crop_scene_to_bbox(
@@ -38,6 +75,15 @@ def _crop_scene_to_bbox(
     output_cache_prefix = output_cache_prefix.replace(" ", "_")  # Ensure no spaces in the cache prefix
     output_cache_prefix = output_cache_prefix.replace(".", "_")  # Ensure no dots in the cache prefix
     output_cache_prefix = output_cache_prefix.replace("-", "neg")  # Ensure no dashes in the cache prefix
+    # Masks cached by the earlier corner-projection method are wrong for cameras inside the box: never reuse them
+    output_cache_prefix = f"{output_cache_prefix}_raybox"
+    # The cache key must also cover the masks being composited in: they are inputs. Otherwise a
+    # dataset that gains (or changes) its masks after a first run keeps reusing crop masks that
+    # never saw them, and every downstream consumer of mask_path silently runs unmasked.
+    if composite_with_existing_masks:
+        fp = _existing_mask_fingerprint(input_scene)
+        if fp:
+            output_cache_prefix = f"{output_cache_prefix}_m{fp}"
 
     input_cache: SfmCache = input_scene.cache
 
@@ -143,62 +189,15 @@ def _crop_scene_to_bbox(
         logger.info(f"Computing image masks for cropping and saving to cache.")
         new_image_metadata = []
 
-        min_x, min_y, min_z, max_x, max_y, max_z = bbox
-
-        # (8, 4)-shaped array representing the corners of the bounding cube containing the input points
-        # in homogeneous coordinates
-        cube_bounds_world_space_homogeneous = np.array(
-            [
-                [min_x, min_y, min_z, 1.0],
-                [min_x, min_y, max_z, 1.0],
-                [min_x, max_y, min_z, 1.0],
-                [min_x, max_y, max_z, 1.0],
-                [max_x, min_y, min_z, 1.0],
-                [max_x, min_y, max_z, 1.0],
-                [max_x, max_y, min_z, 1.0],
-                [max_x, max_y, max_z, 1.0],
-            ]
-        )
-
         for image_meta in tqdm.tqdm(masked_scene.images, unit="imgs", desc="Computing image masks for cropping"):
             cam_meta = image_meta.camera_metadata
-
-            # Transform the cube corners to camera space
-            cube_bounds_cam_space = image_meta.world_to_camera_matrix @ cube_bounds_world_space_homogeneous.T  # [4, 8]
-            # Divide out the homogeneous coordinate -> [3, 8]
-            cube_bounds_cam_space = cube_bounds_cam_space[:3, :] / cube_bounds_cam_space[-1, :]
-
-            # Project the camera-space cube corners into image space [3, 3] * [8, 3] - > [8, 2]
-            cube_bounds_pixel_space = cam_meta.projection_matrix @ cube_bounds_cam_space  # [3, 8]
-            # Divide out the homogeneous coordinate and transpose -> [8, 2]
-            cube_bounds_pixel_space = (cube_bounds_pixel_space[:2, :] / cube_bounds_pixel_space[2, :]).T
-
-            # Compute the pixel-space convex hull of the cube corners
-            convex_hull = ConvexHull(cube_bounds_pixel_space)
-            # Each face of the convex hull is defined by a normal vector and an offset
-            # These define a set of half spaces. We're going to check that we're on the inside of all of them
-            # to determine if a pixel is inside the convex hull
-            hull_normals = convex_hull.equations[:, :-1]  # [num_faces, 2]
-            hull_offsets = convex_hull.equations[:, -1]  # [n_faces]
-
-            # Generate a grid of pixel (u, v) coordinates of shape [image_height, image_width, 2]
-            image_width = image_meta.camera_metadata.width
-            image_height = image_meta.camera_metadata.height
-            pixel_u, pixel_v = np.meshgrid(np.arange(image_width), np.arange(image_height), indexing="xy")
-            pixel_coords = np.stack([pixel_u, pixel_v], axis=-1)  # [image_height, image_width, 2]
-
-            # Shift and take the dot product between each pixel coordinate and the hull half-space normals
-            # to get the shortest signed distance to each face of the convex hull
-            # This produces an (image_height, image_width, num_faces)-shaped array
-            # where each pixel has a signed distance to each face of the convex hull
-            pixel_to_half_space_signed_distances = (
-                pixel_coords @ hull_normals.T + hull_offsets[np.newaxis, np.newaxis, :]
-            )
-
-            # A pixel lies inside the hull if it's signed distance to all faces is less than or equal to zero
-            # This produces a boolean mask of shape [image_height, image_width]
-            # where True indicates the pixel is inside the hull
-            inside_mask = np.all(pixel_to_half_space_signed_distances <= 0.0, axis=-1)  # [image_height, image_width]
+            inside_mask = _pixels_whose_ray_hits_box(
+                image_meta.camera_to_world_matrix,
+                cam_meta.projection_matrix,
+                cam_meta.width,
+                cam_meta.height,
+                bbox,
+            )  # [image_height, image_width]
 
             # If the mask already exists, load it and composite this one into it
             mask_to_save = inside_mask.astype(np.uint8) * 255  # Convert to uint8 mask
