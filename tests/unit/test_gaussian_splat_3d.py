@@ -7,9 +7,10 @@ import unittest
 
 import numpy as np
 import OpenImageIO as oiio
-import point_cloud_utils as pcu
 import torch
 import torch.nn.functional as nnf
+import trimesh
+from fvdb import Grid, JaggedTensor
 from fvdb.utils.tests import (
     create_uniform_grid_points_at_depth,
     generate_center_frame_point_at_depth,
@@ -18,7 +19,7 @@ from fvdb.utils.tests import (
 )
 from parameterized import parameterized, parameterized_class
 
-from fvdb import Grid, JaggedTensor
+import fvdb_reality_capture.functional as frc_functional
 from fvdb_reality_capture import (
     CameraModel,
     GaussianSplat3d,
@@ -26,6 +27,12 @@ from fvdb_reality_capture import (
     evaluate_spherical_harmonics,
     gaussian_render_jagged,
 )
+
+
+def load_ply_vertex_attributes(path: str) -> np.ndarray:
+    """Return the per-vertex properties of a PLY file as a numpy structured array keyed by property name."""
+    # Copy so the fields are writable (torch.from_numpy warns on read-only arrays).
+    return np.array(trimesh.load(path, process=False).metadata["_ply_raw"]["vertex"]["data"])
 
 
 def compare_images(pixels_or_path_a, pixels_or_path_b):
@@ -610,7 +617,6 @@ class TestGaussianSplatIndexSet(BaseGaussianTestCase):
                     )
                 )
         elif src_acc_m2d_grads and not dst_track_m2d_grads:
-
             self.assertEqual(dst.accumulated_mean_2d_gradient_norms, None)
             self.assertEqual(dst.accumulated_gradient_step_counts, None)
             # Check that the destination Gaussian Splat has the same gradient shapes as before
@@ -1168,9 +1174,8 @@ class TestLoadAndSavePly(BaseGaussianTestCase):
         # since we set it to NaN
         gs3d_without_nan = self.nan_gs3d[1:]
 
-        loaded = pcu.load_triangle_mesh(tf.name)
-        attribs = loaded.vertex_data.custom_attributes
-        means_loaded = torch.from_numpy(loaded.vertex_data.positions).to(self.device)
+        attribs = load_ply_vertex_attributes(tf.name)
+        means_loaded = torch.from_numpy(np.stack([attribs["x"], attribs["y"], attribs["z"]], axis=-1)).to(self.device)
         self.assertTrue(torch.allclose(means_loaded, gs3d_without_nan.means))
 
         scales_loaded = torch.from_numpy(
@@ -1207,9 +1212,8 @@ class TestLoadAndSavePly(BaseGaussianTestCase):
 
         self.gs3d.save_ply(tf.name)
 
-        loaded = pcu.load_triangle_mesh(tf.name)
-        attribs = loaded.vertex_data.custom_attributes
-        means_loaded = torch.from_numpy(loaded.vertex_data.positions).to(self.device)
+        attribs = load_ply_vertex_attributes(tf.name)
+        means_loaded = torch.from_numpy(np.stack([attribs["x"], attribs["y"], attribs["z"]], axis=-1)).to(self.device)
         self.assertTrue(torch.allclose(means_loaded, self.gs3d.means))
 
         scales_loaded = torch.from_numpy(
@@ -1264,12 +1268,14 @@ class TestLoadAndSavePly(BaseGaussianTestCase):
         num_cams = 88
         normalization_tx = torch.randn(4, 4)
         cam_to_worlds = torch.randn(num_cams, 4, 4)
+        image_ids = torch.arange(num_cams, dtype=torch.int64).to(torch.uint32)
         cam_types = torch.full((num_cams,), 8).to(torch.int32)
         proj_params = torch.randn(num_cams, 4, 5, 7)
 
         metadata_dict = {
             "normalization_transform": normalization_tx,
             "camera_to_world_matrices": cam_to_worlds,
+            "image_ids": image_ids,
             "projection_types": cam_types,
             "projection_parameters": proj_params,
             "string_parameter": "The Quick brown fox jumps over the lazy dog",
@@ -1289,10 +1295,12 @@ class TestLoadAndSavePly(BaseGaussianTestCase):
 
         assert isinstance(training_info["normalization_transform"], torch.Tensor)
         assert isinstance(training_info["camera_to_world_matrices"], torch.Tensor)
+        assert isinstance(training_info["image_ids"], torch.Tensor)
         assert isinstance(training_info["projection_types"], torch.Tensor)
         assert isinstance(training_info["projection_parameters"], torch.Tensor)
         self.assertTrue(torch.allclose(training_info["normalization_transform"], normalization_tx.to(self.device)))
         self.assertTrue(torch.allclose(training_info["camera_to_world_matrices"], cam_to_worlds.to(self.device)))
+        self.assertTrue(torch.equal(training_info["image_ids"], image_ids.to(self.device)))
         self.assertTrue(torch.equal(training_info["projection_types"], cam_types.to(self.device)))
         self.assertTrue(torch.allclose(training_info["projection_parameters"], proj_params.to(self.device)))
         self.assertEqual(training_info["float_param"], 0.121243243523524650345740953)
@@ -1375,7 +1383,6 @@ class TestLoadAndSavePly(BaseGaussianTestCase):
 
 
 class TestGaussianRender(BaseGaussianTestCase):
-
     def setUp(self):
         super().setUp()
 
@@ -1581,7 +1588,6 @@ class TestGaussianRender(BaseGaussianTestCase):
 
 
 class TestGaussianContributingGaussianIdsRender(BaseGaussianTestCase):
-
     def setUp(self):
         super().setUp()
         # Reducing width/height to reduce file size of reference test data
@@ -2391,9 +2397,9 @@ class TestGaussianRenderSparse(BaseGaussianTestCase):
         assert self.gs3d.means.grad is not None, "Gradients not computed for means in sparse depth render"
         assert self.gs3d.quats.grad is not None, "Gradients not computed for quats in sparse depth render"
         assert self.gs3d.log_scales.grad is not None, "Gradients not computed for log_scales in sparse depth render"
-        assert (
-            self.gs3d.logit_opacities.grad is not None
-        ), "Gradients not computed for logit_opacities in sparse depth render"
+        assert self.gs3d.logit_opacities.grad is not None, (
+            "Gradients not computed for logit_opacities in sparse depth render"
+        )
         sparse_means_grad = self.gs3d.means.grad.clone()
         sparse_quats_grad = self.gs3d.quats.grad.clone()
         sparse_log_scales_grad = self.gs3d.log_scales.grad.clone()
@@ -2503,9 +2509,9 @@ class TestGaussianRenderSparse(BaseGaussianTestCase):
         assert self.gs3d.means.grad is not None, "Gradients not computed for means in sparse features render"
         assert self.gs3d.quats.grad is not None, "Gradients not computed for quats in sparse features render"
         assert self.gs3d.log_scales.grad is not None, "Gradients not computed for log_scales in sparse features render"
-        assert (
-            self.gs3d.logit_opacities.grad is not None
-        ), "Gradients not computed for logit_opacities in sparse features render"
+        assert self.gs3d.logit_opacities.grad is not None, (
+            "Gradients not computed for logit_opacities in sparse features render"
+        )
         assert self.gs3d.sh0.grad is not None, "Gradients not computed for sh0 in sparse features render"
         assert self.gs3d.shN.grad is not None, "Gradients not computed for shN in sparse features render"
         sparse_means_grad = self.gs3d.means.grad.clone()
@@ -2631,9 +2637,9 @@ class TestGaussianRenderSparse(BaseGaussianTestCase):
         assert self.gs3d.means.grad is not None, "Gradients not computed for means in sparse features render"
         assert self.gs3d.quats.grad is not None, "Gradients not computed for quats in sparse features render"
         assert self.gs3d.log_scales.grad is not None, "Gradients not computed for log_scales in sparse features render"
-        assert (
-            self.gs3d.logit_opacities.grad is not None
-        ), "Gradients not computed for logit_opacities in sparse features render"
+        assert self.gs3d.logit_opacities.grad is not None, (
+            "Gradients not computed for logit_opacities in sparse features render"
+        )
         assert self.gs3d.sh0.grad is not None, "Gradients not computed for sh0 in sparse features render"
         assert self.gs3d.shN.grad is not None, "Gradients not computed for shN in sparse features render"
         sparse_means_grad = self.gs3d.means.grad.clone()
@@ -3994,7 +4000,7 @@ class TestGaussianRenderSparseDuplicatePixels(BaseGaussianTestCase):
             segment = ids.jdata.flatten()[offsets[i] : offsets[i + 1]]
             self.assertTrue(
                 torch.equal(segment, alone[key]),
-                f"pixel {key} got contributors {segment.tolist()} " f"but renders {alone[key].tolist()} on its own",
+                f"pixel {key} got contributors {segment.tolist()} but renders {alone[key].tolist()} on its own",
             )
 
     def test_sparse_render_contributing_gaussian_ids_duplicates_match_unique(self):
@@ -5079,14 +5085,14 @@ class TestProjectionGradsMultiCamera(unittest.TestCase):
 
 
 class TestDeduplicatePixels(unittest.TestCase):
-    """Unit tests for GaussianSplat3d._deduplicate_pixels (pure-Python implementation)."""
+    """Unit tests for fvdb_reality_capture.functional.deduplicate_pixels."""
 
     IMAGE_WIDTH = 64
     IMAGE_HEIGHT = 64
 
     @staticmethod
     def _dedup(pixels_jt, w=64, h=64):
-        return GaussianSplat3d._deduplicate_pixels(pixels_jt, w, h)
+        return frc_functional.deduplicate_pixels(pixels_jt, w, h)
 
     @parameterized.expand([(torch.int32,), (torch.int64,)])
     def test_empty(self, dtype):
@@ -5111,7 +5117,7 @@ class TestDeduplicatePixels(unittest.TestCase):
         unique, inv, has_dups = self._dedup(pixels)
         self.assertFalse(has_dups)
         self.assertEqual(unique.jdata.shape[0], 5)
-        self.assertEqual(inv.shape[0], 5)
+        self.assertEqual(inv.shape[0], 0)  # nothing to reorder without duplicates
 
     @parameterized.expand([(torch.int32,), (torch.int64,)])
     def test_some_duplicates(self, dtype):

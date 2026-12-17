@@ -14,12 +14,12 @@ import numpy as np
 import torch
 import torch.nn.functional as nnf
 import torch.utils.data
-from torch.utils import _pytree
-from torch.utils.data import default_collate
 import tqdm
-from fvdb.utils.metrics import psnr, ssim
+from fvdb.utils.metrics import fused_l1_ssim_loss, psnr, ssim
 from fvdb.viz import Scene
 from scipy.spatial import cKDTree  # type: ignore
+from torch.utils import _pytree
+from torch.utils.data import default_collate
 
 from fvdb_reality_capture.sfm_scene import SfmScene
 from fvdb_reality_capture.tools import export_splats_to_usd
@@ -29,8 +29,8 @@ from ._gaussian_splat_viz import gaussian_splat_to_view_data
 from ._private.lpips import LPIPSLoss
 from ._private.utils import crop_image_batch
 from .camera_pose_adjust import CameraPoseAdjustment
+from .checkpoint import GAUSSIAN_SPLAT_RECONSTRUCTION_METHOD_VERSION
 from .gaussian_splat_dataset import SfmDataset
-from .gaussian_splatting import GaussianSplat3d
 from .gaussian_splat_optimizer import (
     BaseGaussianSplatOptimizer,
     GaussianSplatOptimizerConfig,
@@ -39,6 +39,13 @@ from .gaussian_splat_reconstruction_writer import (
     GaussianSplatReconstructionBaseWriter,
     GaussianSplatReconstructionWriter,
 )
+from .gaussian_splatting import GaussianSplat3d
+
+# Each initial gaussian's scale comes from the mean distance to (up to) its 3 nearest neighbors. The k-nearest-neighbor
+# query returns the point itself plus k - 1 neighbors, so k is 4.
+_INIT_KNN_K = 4
+# Initialization needs at least one neighbor per point to estimate a scale.
+_INIT_MIN_POINTS = 2
 
 
 def _collate_cached_sfm_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
@@ -105,6 +112,21 @@ def _scale_shift_invariant_l1(
         t_hat = (t - t_med) / t_mad
         per_image_losses.append((p_hat - t_hat).abs().mean())
     return torch.stack(per_image_losses).mean()
+
+
+def _num_steps_per_epoch(num_training_images: int, batch_size: int) -> int:
+    """Number of optimizer steps in one epoch.
+
+    Each step consumes one minibatch, and the training loader keeps the final partial batch.
+
+    Args:
+        num_training_images (int): Number of images in the training set.
+        batch_size (int): Number of images per optimizer step.
+
+    Returns:
+        num_steps_per_epoch (int): ``ceil(num_training_images / batch_size)``.
+    """
+    return (num_training_images + batch_size - 1) // batch_size
 
 
 @dataclass
@@ -241,79 +263,12 @@ class GaussianSplatReconstructionConfig:
     ``depth / alpha``, which a faint layer at the right depth satisfies without rendering a surface. Default: ``0.0``.
     """
 
-    interp_depth_reg: float = 0.0
-    """
-    Weight for the interpolated sparse depth loss. The sparse depth loss (:attr:`sparse_depth_reg`) only constrains the
-    pixels where an SfM point exists; a textureless surface with the same colour as whatever lies behind it can lose a
-    whole patch between those points without any photometric or depth gradient noticing. This term fills the gap: the
-    SfM points of each image are Delaunay-triangulated in image space, triangles whose three depths agree to within
-    :attr:`interp_depth_planarity` (i.e. that do not straddle a depth discontinuity) are kept, and the rendered depth
-    is supervised at pixels sampled inside them against the inverse-depth interpolation of the vertices, which is
-    exact for a plane. Same L1-on-median-normalised-depth form as the sparse term. Default: ``0.0`` (off).
-    """
-
-    interp_depth_planarity: float = 0.03
-    """
-    For :attr:`interp_depth_reg`: a triangle is used only if its three SfM points lie on the same locally fitted
-    plane. Each point gets a plane from its ``interp_depth_plane_k`` nearest visible SfM points (camera space);
-    the point is reliable if the fit residual is below ``interp_depth_planarity`` times the image's median depth,
-    and a triangle is accepted if all three vertices are reliable, their normals agree within
-    ``interp_depth_normal_cos`` and each vertex lies within the same tolerance of the other vertices' planes.
-    This is what stops a triangle spanning a wall and a nearer feature at similar depth from pulling the wall
-    forward. Default: ``0.03``.
-    """
-
-    interp_depth_plane_k: int = 12
-    """Number of nearest visible SfM points used to fit each point's local plane. Default: ``12``."""
-
-    interp_depth_normal_cos: float = 0.97
-    """Minimum cosine between the three vertex-plane normals of an accepted triangle. Default: ``0.97`` (~14 deg)."""
-
-    interp_depth_max_edge: float = 0.35
-    """
-    Maximum triangle edge length for :attr:`interp_depth_reg`, as a fraction of the image width. Guards against a
-    few far-apart points spanning unrelated regions. Default: ``0.35``.
-    """
-
-    interp_depth_samples: int = 8192
-    """
-    Number of pixels sampled per step inside the accepted triangles for :attr:`interp_depth_reg`. Default: ``8192``.
-    """
-
-    interp_depth_max_rel_error: float = 0.5
-    """
-    Truncation for :attr:`interp_depth_reg`: a sampled pixel contributes only if the rendered surface there has
-    alpha > 0.5 and its depth is within this relative distance of the interpolated depth. Image-space triangles do
-    not know about empty space, so without this a far background seen between two foreground points at equal depth
-    would be pulled onto a phantom plane; the back of a gap in a thin wall (a few percent deeper) stays in range.
-    Default: ``0.5``.
-    """
-
     dense_depth_attribute: str | None = None
     """
     Name of a :class:`~fvdb_reality_capture.sfm_scene.DepthMapAttribute` registered on the scene to use as a
     per-pixel ground-truth depth target. If ``None`` and :attr:`dense_depth_reg` is non-zero, a ``ValueError`` is raised.
 
     Default: ``None`` (no dense depth supervision).
-    """
-
-    depth_smoothness_reg: float = 0.0
-    """
-    Weight on an edge-aware curvature penalty on the rendered inverse depth.
-
-    Textureless surfaces are geometrically unconstrained during optimization: the photometric loss
-    has no depth gradient where the image has no gradient, and the sparse depth loss cannot help
-    because SfM triangulates no points there. The wall is free to undulate, and does -- measured on
-    one scene, a ripple of ~0.017 scene units at a ~0.15 unit wavelength, present in every fused mesh.
-
-    This penalizes the second finite difference of the rendered inverse depth, weighted by
-    ``exp(-|grad I| / 0.01)`` computed on the ground-truth pixels, so the penalty is full where the
-    image is flat and vanishes across real edges. Inverse depth is used because it is linear in pixel
-    coordinates for a plane under perspective, so an oblique plane costs nothing -- only curvature
-    does. The term is normalized by the per-image median inverse depth and is therefore scene-scale
-    independent.
-
-    Default: ``0.0`` (disabled).
     """
 
     dense_depth_reg: float = 0.0
@@ -534,7 +489,7 @@ class GaussianSplatReconstruction:
     These methods allow you to pause and resume reconstructions from checkpoints.
     """
 
-    version = "0.1.0"
+    version = GAUSSIAN_SPLAT_RECONSTRUCTION_METHOD_VERSION
 
     _magic = "GaussianSplattingCheckpoint"
 
@@ -576,7 +531,7 @@ class GaussianSplatReconstruction:
         use_every_n_as_val: int = -1,
         viz_update_interval_epochs: float = 10,
         log_interval_steps: int = 10,
-        device: str | torch.device = "cuda",
+        device: str | torch.device = "cuda:0",
     ):
         """
         Create a :class:`GaussianSplatReconstruction` instance from an :class:`~fvdb_reality_capture.sfm_scene.sfm_scene.SfmScene`, used to reconstruct
@@ -639,15 +594,16 @@ class GaussianSplatReconstruction:
         render_backend = make_render_backend(config.render_backend)
         render_backend.validate_scene_cameras(model, train_dataset, config, torch.device(device))
 
-        # Initialize optimizer
-        max_steps = config.max_epochs * len(train_dataset)
-        optimizer = optimizer_config.make_optimizer(model=model, sfm_scene=train_dataset.sfm_scene)
-        optimizer.reset_learning_rates_and_decay(batch_size=config.batch_size, expected_steps=max_steps)
+        # Decay the learning rate over the optimizer steps the training loop will run.
+        # The loop stops at max_epochs even when max_steps is larger.
+        num_steps_per_epoch = _num_steps_per_epoch(len(train_dataset), config.batch_size)
+        expected_steps = config.max_epochs * num_steps_per_epoch
+        if config.max_steps is not None:
+            expected_steps = min(expected_steps, config.max_steps)
 
-        if config.batch_size > 1:
-            num_steps_per_epoch = int(np.ceil(len(train_dataset) / config.batch_size))
-        else:
-            num_steps_per_epoch = len(train_dataset)
+        # Initialize optimizer
+        optimizer = optimizer_config.make_optimizer(model=model, sfm_scene=train_dataset.sfm_scene)
+        optimizer.reset_learning_rates_and_decay(batch_size=config.batch_size, expected_steps=expected_steps)
 
         # Initialize pose optimizer
         pose_adjust_model, pose_adjust_optimizer, pose_adjust_scheduler = None, None, None
@@ -687,7 +643,7 @@ class GaussianSplatReconstruction:
         viz_scene: Scene | None = None,
         viz_update_interval_epochs: float = 1.0,
         log_interval_steps: int = 10,
-        device: str | torch.device = "cuda",
+        device: str | torch.device = "cuda:0",
     ):
         """
         Load a :class:`GaussianSplatReconstruction` instance from a state dictionary (extracted with the :meth:`state_dict` method).
@@ -793,10 +749,7 @@ class GaussianSplatReconstruction:
             pose_adjust_model_state = cls._move_state_tensors_to_device(state_dict["pose_adjust_model"], device)
             pose_adjust_optimizer_state = cls._move_state_tensors_to_device(state_dict["pose_adjust_optimizer"], device)
             pose_adjust_scheduler_state = cls._move_state_tensors_to_device(state_dict["pose_adjust_scheduler"], device)
-            if config.batch_size > 1:
-                num_steps_per_epoch = int(np.ceil(len(train_indices) / config.batch_size))
-            else:
-                num_steps_per_epoch = len(train_indices)
+            num_steps_per_epoch = _num_steps_per_epoch(len(train_indices), config.batch_size)
             pose_adjust_model, pose_adjust_optimizer, pose_adjust_scheduler = cls._make_pose_optimizer(
                 config, device, sfm_scene.num_images, num_steps_per_epoch
             )
@@ -934,7 +887,7 @@ class GaussianSplatReconstruction:
         self._training_dataset = SfmDataset(
             sfm_scene=sfm_scene,
             dataset_indices=train_indices,
-            return_visible_points=(self.config.sparse_depth_reg > 0.0 or self.config.interp_depth_reg > 0.0),
+            return_visible_points=(self.config.sparse_depth_reg > 0.0),
             load_attributes=dense_depth_load,
             cache_images=self.config.cache_training_images,
         )
@@ -1046,6 +999,7 @@ class GaussianSplatReconstruction:
 
         * ``normalization_transform``: The transformation matrix used to normalize the scene.
         * ``camera_to_world_matrices``: The optimized camera-to-world matrices for the images used during reconstruction.
+        * ``image_ids``: Stable SfM image IDs corresponding to ``camera_to_world_matrices``.
         * ``projection_matrices``: The projection matrices for the images used during reconstruction.
         * ``image_sizes``: The sizes of the images used during reconstruction.
         * ``median_depths``: The median depth values (distance from camera to scene) for each image used during reconstruction.
@@ -1062,6 +1016,15 @@ class GaussianSplatReconstruction:
         training_camera_to_world_matrices = torch.from_numpy(self._training_dataset.camera_to_world_matrices).to(
             dtype=torch.float32, device=self.device
         )
+        training_image_ids_list = [
+            self._training_dataset.sfm_scene.images[int(index)].image_id for index in self._training_dataset.indices
+        ]
+        if any(image_id < 0 or image_id > np.iinfo(np.uint32).max for image_id in training_image_ids_list):
+            raise ValueError("SfM image IDs must fit in uint32 to be saved in Gaussian PLY metadata.")
+        # Gaussian PLY tensor metadata does not support int64; SfM image IDs are non-negative and
+        # naturally fit the supported uint32 representation. Keep on self.device so it matches the paired
+        # camera_to_world_matrices (both are ordered by self._training_dataset.indices).
+        training_image_ids = torch.tensor(training_image_ids_list, dtype=torch.uint32, device=self.device)
         training_median_depths = torch.from_numpy(self._training_dataset.sfm_scene.median_depth_per_image).to(
             dtype=torch.float32, device=self.device
         )[self._training_dataset.indices]
@@ -1076,13 +1039,16 @@ class GaussianSplatReconstruction:
         training_image_sizes = torch.from_numpy(self._training_dataset.image_sizes.astype(np.int32))
         training_camera_models = torch.from_numpy(self._training_dataset.camera_models.astype(np.int32))
         training_distortion_coeffs = torch.from_numpy(self._training_dataset.distortion_coeffs.astype(np.float32))
+        # Keep the normalization transform in float64: for georeferenced (e.g. ECEF -> ENU) scenes its translation
+        # is up to ~6.4e6 m, where float32 spacing reaches 0.5 m.
         normalization_transform = torch.from_numpy(self.training_dataset.sfm_scene.transformation_matrix).to(
-            torch.float32
+            torch.float64
         )
 
         return {
             "normalization_transform": normalization_transform,
             "camera_to_world_matrices": training_camera_to_world_matrices,
+            "image_ids": training_image_ids,
             "projection_matrices": training_projection_matrices,
             "image_sizes": training_image_sizes,
             "camera_models": training_camera_models,
@@ -1195,7 +1161,7 @@ class GaussianSplatReconstruction:
                             for the Gaussians.
         """
 
-        def _knn(x_np: np.ndarray, k: int = 4) -> torch.Tensor:
+        def _knn(x_np: np.ndarray, k: int) -> torch.Tensor:
             kd_tree = cKDTree(x_np)  # type: ignore
             distances, _ = kd_tree.query(x_np, k=k)
             return torch.from_numpy(distances).to(device=device, dtype=torch.float32)
@@ -1205,8 +1171,16 @@ class GaussianSplatReconstruction:
             return (rgb - 0.5) / C0
 
         num_gaussians = training_dataset.points.shape[0]
+        if num_gaussians < _INIT_MIN_POINTS:
+            raise ValueError(
+                f"Cannot initialize a model from {num_gaussians} points; at least {_INIT_MIN_POINTS} are required to "
+                "estimate initial gaussian scales."
+            )
 
-        dist2_avg = (_knn(training_dataset.points, 4)[:, 1:] ** 2).mean(dim=-1)  # [N,]
+        # With fewer than _INIT_KNN_K points, use every other point as a neighbor. Querying for more neighbors than
+        # exist would return infinite distances and so infinite scales.
+        knn_k = min(_INIT_KNN_K, num_gaussians)
+        dist2_avg = (_knn(training_dataset.points, knn_k)[:, 1:] ** 2).mean(dim=-1).clamp_min(1e-7)  # [N,]
         dist_avg = torch.sqrt(dist2_avg)
 
         log_scales = (
@@ -1333,120 +1307,6 @@ class GaussianSplatReconstruction:
             f"Clipped {num_clipped_gaussians:,} Gaussians outside the crop bounding box min={bbox_min}, max={bbox_max}."
         )
 
-    def _interpolated_sparse_depth(
-        self,
-        uv: torch.Tensor,
-        z: torch.Tensor,
-        projection: torch.Tensor,
-        median_depth: torch.Tensor,
-        image_width: int,
-        image_height: int,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """
-        Densify one image's sparse SfM depths across locally planar regions, for :attr:`Config.interp_depth_reg`.
-
-        The visible SfM points are lifted to camera space and each gets a plane fitted to its nearest
-        neighbours. The point pixels are Delaunay-triangulated; a triangle is kept only when its three
-        vertices are reliably planar, share a normal and lie on each other's planes -- i.e. when the
-        three points belong to one flat surface, so that continuing that surface across the triangle is
-        justified. Pixels are sampled inside the kept triangles (area-weighted, uniform barycentric) and
-        the target depth is the intersection of the pixel ray with the mean vertex plane.
-
-        Args:
-            uv: ``[N, 2]`` integer pixel coordinates (x, y) of the SfM points visible in the image.
-            z: ``[N]`` their depths.
-            projection: ``[3, 3]`` camera intrinsics for this image.
-            median_depth: scalar median depth of the image, sets the planarity tolerances.
-            image_width: Width of the image in pixels.
-            image_height: Height of the image in pixels.
-
-        Returns:
-            ``(pixels [M, 2] long, depths [M])`` on the model device, or ``(None, None)`` when no
-            triangle survives the gates.
-        """
-        from scipy.spatial import Delaunay, cKDTree  # local import: only needed when the term is on
-
-        uv_np = uv.detach().cpu().numpy().astype(np.float64)
-        z_np = z.detach().cpu().numpy().astype(np.float64)
-        K = projection.detach().cpu().numpy().astype(np.float64)
-        med = float(median_depth)
-        k = int(self.config.interp_depth_plane_k)
-        if len(uv_np) < max(k + 1, 8) or np.ptp(uv_np[:, 0]) < 1 or np.ptp(uv_np[:, 1]) < 1 or med <= 0:
-            return None, None
-        # camera-space points and per-point local planes
-        Kinv = np.linalg.inv(K)
-        rays = (Kinv @ np.c_[uv_np, np.ones(len(uv_np))].T).T  # [N, 3], z = 1
-        X = rays * z_np[:, None]
-        _, nn = cKDTree(X).query(X, k=k + 1)
-        nb = X[nn]  # [N, k+1, 3]
-        c = nb.mean(1, keepdims=True)
-        _, sv, vt = np.linalg.svd(nb - c, full_matrices=False)
-        normals = vt[:, 2, :]  # [N, 3]
-        offsets = -(normals * c[:, 0, :]).sum(1)  # plane: n.X + d = 0
-        resid = sv[:, 2] / np.sqrt(k + 1)  # rms distance of the neighbours from the plane
-        tol = self.config.interp_depth_planarity * med
-        reliable = resid < tol
-        # triangles
-        try:
-            tri = Delaunay(uv_np).simplices  # [T, 3]
-        except Exception:
-            return None, None
-        keep = reliable[tri].all(1)
-        n_t = normals[tri]  # [T, 3, 3]
-        cos01 = np.abs((n_t[:, 0] * n_t[:, 1]).sum(1))
-        cos12 = np.abs((n_t[:, 1] * n_t[:, 2]).sum(1))
-        cos20 = np.abs((n_t[:, 2] * n_t[:, 0]).sum(1))
-        keep &= np.minimum(np.minimum(cos01, cos12), cos20) > self.config.interp_depth_normal_cos
-        # each vertex must lie on the other vertices' planes
-        Xt = X[tri]  # [T, 3, 3]
-        for i in range(3):
-            for j in range(3):
-                if i != j:
-                    keep &= np.abs((n_t[:, i] * Xt[:, j]).sum(1) + offsets[tri[:, i]]) < tol
-        p = uv_np[tri]
-        e = np.stack(
-            [
-                np.linalg.norm(p[:, 0] - p[:, 1], axis=1),
-                np.linalg.norm(p[:, 1] - p[:, 2], axis=1),
-                np.linalg.norm(p[:, 2] - p[:, 0], axis=1),
-            ],
-            1,
-        ).max(1)
-        keep &= e < self.config.interp_depth_max_edge * image_width
-        if not keep.any():
-            return None, None
-        tri, p, n_t = tri[keep], p[keep], n_t[keep]
-        # mean plane per triangle (normals oriented consistently, then averaged)
-        sgn = np.sign((n_t * n_t[:, :1, :]).sum(2))[:, :, None]
-        sgn[sgn == 0] = 1
-        n_mean = (n_t * sgn).mean(1)
-        n_mean /= np.maximum(np.linalg.norm(n_mean, axis=1, keepdims=True), 1e-12)
-        d_mean = -(n_mean * Xt[keep].mean(1)).sum(1)
-        area = 0.5 * np.abs(
-            (p[:, 1, 0] - p[:, 0, 0]) * (p[:, 2, 1] - p[:, 0, 1]) - (p[:, 2, 0] - p[:, 0, 0]) * (p[:, 1, 1] - p[:, 0, 1])
-        )
-        if area.sum() <= 0:
-            return None, None
-        rng = np.random.default_rng()
-        m = int(self.config.interp_depth_samples)
-        pick = rng.choice(len(tri), size=m, p=area / area.sum())
-        r1, r2 = rng.random(m), rng.random(m)
-        s1 = np.sqrt(r1)
-        w = np.stack([1.0 - s1, s1 * (1.0 - r2), s1 * r2], 1)  # uniform barycentric sampling
-        pix = (w[:, :, None] * p[pick]).sum(1)
-        px = np.clip(np.rint(pix[:, 0]), 0, image_width - 1).astype(np.int64)
-        py = np.clip(np.rint(pix[:, 1]), 0, image_height - 1).astype(np.int64)
-        # ray-plane intersection: X = t * r, n.X + d = 0 -> t = -d / (n.r); depth = t (r has z = 1)
-        r = (Kinv @ np.c_[px, py, np.ones(m)].T).T
-        denom = (n_mean[pick] * r).sum(1)
-        ok = np.abs(denom) > 1e-6
-        depth = np.where(ok, -d_mean[pick] / np.where(ok, denom, 1.0), np.nan)
-        ok &= np.isfinite(depth) & (depth > 0)
-        if ok.sum() < 16:
-            return None, None
-        pixels = torch.from_numpy(np.stack([px[ok], py[ok]], 1)).to(self.device)
-        return pixels, torch.from_numpy(depth[ok]).to(self.device, dtype=torch.float32)
-
     def optimize(self, show_progress: bool = True, log_tag: str = "reconstruct") -> None:
         """
         Run the reconstruction optimization loop to optimize reconstruct a Gaussian Splatting radiance field from a set of posed images.
@@ -1480,10 +1340,7 @@ class GaussianSplatReconstruction:
             ),
         )
 
-        if self.config.batch_size > 1:
-            num_steps_per_epoch = np.ceil(len(self.training_dataset) / self.config.batch_size).astype(int)
-        else:
-            num_steps_per_epoch = len(self.training_dataset)
+        num_steps_per_epoch = _num_steps_per_epoch(len(self.training_dataset), self.config.batch_size)
 
         # Calculate total steps, allowing max_steps to override the computed value
         computed_total_steps: int = int(self.config.max_epochs * num_steps_per_epoch)
@@ -1542,7 +1399,6 @@ class GaussianSplatReconstruction:
 
         for epoch in range(start_epoch, self.config.max_epochs):
             for minibatch in trainloader:
-
                 # Camera pose optimization
                 image_ids: torch.Tensor | None = None
                 if self.pose_adjust_model is not None:
@@ -1565,9 +1421,9 @@ class GaussianSplatReconstruction:
                 projection_mats = minibatch["projection"].to(self.device)  # [B, 3, 3]
                 camera_models = minibatch["camera_model"]
                 distortion_coeffs = minibatch["distortion_coeffs"]
-                image = minibatch["image"]  # [B, H, W, 3]
+                image = minibatch["image"]  # [B, 3, H, W]
                 mask = minibatch["mask"] if "mask" in minibatch and not self.config.ignore_masks else None
-                image_height, image_width = image.shape[1:3]
+                image_height, image_width = image.shape[-2:]
                 sparse_depth = minibatch["sparse_depth"].to(self.device) if "sparse_depth" in minibatch else None
                 sparse_depth_uv = (
                     minibatch["sparse_depth_uv"].to(self.device, dtype=torch.int32)
@@ -1590,9 +1446,13 @@ class GaussianSplatReconstruction:
                 sh_degree_to_use = min(self._global_step // increase_sh_degree_every_step, self.config.sh_degree)
                 # If you have very large images, you can iterate over disjoint crops and accumulate gradients
                 # If self.optimization_config.crops_per_image is 1, then this just returns the image
-                for pixels, mask_pixels, crop, is_last in crop_image_batch(image, mask, self.config.crops_per_image):
-                    # Actual pixels to compute the loss on, normalized to [0, 1]
-                    pixels: torch.Tensor = pixels.to(device=self.device) / 255.0  # [1, H, W, 3]
+                for pixels, mask_pixels, crop, is_last in crop_image_batch(
+                    image.permute(0, 2, 3, 1), mask, self.config.crops_per_image
+                ):
+                    # Unmasked targets are normalized by the fused loss.
+                    pixels = pixels.permute(0, 3, 1, 2).contiguous()  # [B, 3, H, W]
+                    if mask_pixels is not None:
+                        pixels = pixels.to(device=self.device)
 
                     # Render an image from the gaussian splats
                     # possibly using a crop of the full image
@@ -1618,15 +1478,16 @@ class GaussianSplatReconstruction:
                     if mask_pixels is not None:
                         # set the ground truth pixel values to match render, thus loss is zero at mask pixels and not updated
                         mask_pixels = mask_pixels.to(self.device)
-                        pixels[~mask_pixels] = image.detach()[~mask_pixels]
+                        pixels = pixels / 255.0
+                        pixels.permute(0, 2, 3, 1)[~mask_pixels] = image.detach()[~mask_pixels]
 
-                    # Image losses
-                    l1loss = nnf.l1_loss(image, pixels)
-                    ssimloss = 1.0 - ssim(
-                        image.permute(0, 3, 1, 2).contiguous(),
-                        pixels.permute(0, 3, 1, 2).contiguous(),
+                    # Convert the render once for both losses; targets are already contiguous NCHW.
+                    image_nchw = image.permute(0, 3, 1, 2).contiguous()
+                    if mask_pixels is None:
+                        pixels = torch.ops.fvdb._copy_image_to_device.default(pixels, self.device)
+                    loss = fused_l1_ssim_loss(
+                        image_nchw, pixels, self.config.ssim_lambda, normalize_target=mask_pixels is None
                     )
-                    loss = torch.lerp(l1loss, ssimloss, self.config.ssim_lambda)  # type: ignore
 
                     # Apply any additional regularization to the model for the given
                     # optimizer.
@@ -1656,36 +1517,6 @@ class GaussianSplatReconstruction:
                     else:
                         depth_loss = 0.0
 
-                    # Interpolated sparse depth loss: supervise the depth between the SfM points, on
-                    # triangles that do not straddle a depth discontinuity (see the config docstring).
-                    if (
-                        self.config.interp_depth_reg > 0.0
-                        and sparse_depth is not None
-                        and sparse_depth_uv is not None
-                        and median_depths is not None
-                        and sparse_depth_uv.numel() >= 6
-                    ):
-                        if render_outputs.depth is None:
-                            raise RuntimeError("Model did not render depth channel, but interp depth loss is enabled.")
-                        interp_uv, interp_z = self._interpolated_sparse_depth(
-                            sparse_depth_uv[0], sparse_depth[0], projection_mats[0], median_depths[0],
-                            image_width, image_height,
-                        )
-                        if interp_uv is not None:
-                            depth = render_outputs.depth[..., 0]  # [1, H, W]
-                            d_i = depth[:, interp_uv[:, 1], interp_uv[:, 0]]  # [1, M]
-                            a_i = render_outputs.alpha[:, interp_uv[:, 1], interp_uv[:, 0], 0]  # [1, M]
-                            pred_i = d_i / torch.clamp(a_i, min=1e-6) / median_depths.unsqueeze(1)
-                            tgt_i = interp_z.unsqueeze(0) / median_depths.unsqueeze(1)
-                            # Only where a surface is rendered and it is plausibly the one the points lie on.
-                            valid_i = (a_i > 0.5) & (
-                                (pred_i - tgt_i).abs() < self.config.interp_depth_max_rel_error * tgt_i
-                            )
-                            if valid_i.any():
-                                loss = loss + (
-                                    (pred_i - tgt_i).abs()[valid_i].mean() * self.config.interp_depth_reg
-                                )
-
                     # Dense depth loss (from a DepthMapAttribute on the scene).
                     if dense_depth_tgt is not None and self.config.dense_depth_reg > 0.0:
                         if self.config.batch_size > 1:
@@ -1714,31 +1545,6 @@ class GaussianSplatReconstruction:
                         loss = loss + dense_depth_loss
                     else:
                         dense_depth_loss = 0.0
-
-                    # Edge-aware curvature penalty on inverse depth (see config docstring).
-                    if self.config.depth_smoothness_reg > 0.0:
-                        if render_outputs.depth is None:
-                            raise RuntimeError(
-                                "Model did not render depth channel, but depth smoothness loss is enabled."
-                            )
-                        alpha_s = render_outputs.alpha[..., 0]  # [B, h, w]
-                        depth_s = render_outputs.depth[..., 0] / torch.clamp(alpha_s, min=1e-6)
-                        inv = 1.0 / torch.clamp(depth_s, min=1e-6)
-                        inv = inv / torch.clamp(inv.flatten(1).median(dim=1).values, min=1e-9).view(-1, 1, 1)
-                        # second differences along each image axis
-                        dxx = inv[:, :, 2:] - 2.0 * inv[:, :, 1:-1] + inv[:, :, :-2]
-                        dyy = inv[:, 2:, :] - 2.0 * inv[:, 1:-1, :] + inv[:, :-2, :]
-                        # image gradient from the ground truth, so the weights cannot be gamed by the render
-                        gray = pixels.mean(dim=-1)  # [B, h, w]
-                        gx = torch.abs(gray[:, :, 2:] - gray[:, :, :-2])
-                        gy = torch.abs(gray[:, 2:, :] - gray[:, :-2, :])
-                        wx = torch.exp(-gx / 0.01) * alpha_s[:, :, 1:-1].detach()
-                        wy = torch.exp(-gy / 0.01) * alpha_s[:, 1:-1, :].detach()
-                        smooth_loss = (
-                            (torch.abs(dxx) * wx).sum() / wx.sum().clamp(min=1.0)
-                            + (torch.abs(dyy) * wy).sum() / wy.sum().clamp(min=1.0)
-                        ) * self.config.depth_smoothness_reg
-                        loss = loss + smooth_loss
 
                     # If you're optimizing poses, regularize the pose parameters so the poses
                     # don't drift too far from the initial values
@@ -1778,12 +1584,12 @@ class GaussianSplatReconstruction:
                 # If you enabled pose optimization, step the pose optimizer if we performed a
                 # pose update this iteration
                 if self.config.optimize_camera_poses and pose_opt_start_step <= self._global_step < pose_opt_stop_step:
-                    assert (
-                        self.pose_adjust_optimizer is not None
-                    ), "Pose optimizer should be initialized if pose optimization is enabled."
-                    assert (
-                        self.pose_adjust_scheduler is not None
-                    ), "Pose scheduler should be initialized if pose optimization is enabled."
+                    assert self.pose_adjust_optimizer is not None, (
+                        "Pose optimizer should be initialized if pose optimization is enabled."
+                    )
+                    assert self.pose_adjust_scheduler is not None, (
+                        "Pose scheduler should be initialized if pose optimization is enabled."
+                    )
                     self.pose_adjust_optimizer.step()
                     self.pose_adjust_scheduler.step()
                     self.pose_adjust_optimizer.zero_grad(set_to_none=True)
@@ -1801,8 +1607,6 @@ class GaussianSplatReconstruction:
                     mem_allocated = torch.cuda.memory_allocated(self.device) / (1024**3)
                     mem_reserved = torch.cuda.memory_reserved(self.device) / (1024**3)
                     self._writer.log_metric(self._global_step, f"{log_tag}/loss", loss.item())
-                    self._writer.log_metric(self._global_step, f"{log_tag}/l1loss", l1loss.item())
-                    self._writer.log_metric(self._global_step, f"{log_tag}/ssimloss", ssimloss.item())
                     self._writer.log_metric(
                         self._global_step,
                         f"{log_tag}/depth_loss",
@@ -1906,10 +1710,11 @@ class GaussianSplatReconstruction:
             projection_matrices = data["projection"].to(device)
             camera_models = data["camera_model"].to(device)
             distortion_coeffs = data["distortion_coeffs"].to(device)
-            ground_truth_image = data["image"].to(device) / 255.0
+            ground_truth_image = data["image"].to(device) / 255.0  # [B, 3, H, W]
+            ground_truth_image_hwc = ground_truth_image.permute(0, 2, 3, 1)
             mask_pixels = data["mask"] if "mask" in data and not self.config.ignore_masks else None
 
-            height, width = ground_truth_image.shape[1:3]
+            height, width = ground_truth_image.shape[-2:]
 
             torch.cuda.synchronize()
             tic = time.time()
@@ -1938,13 +1743,14 @@ class GaussianSplatReconstruction:
             if mask_pixels is not None:
                 # set the ground truth pixel values to match render, thus loss is zero at mask pixels and not updated
                 mask_pixels = mask_pixels.to(self.device)
-                ground_truth_image[~mask_pixels] = predicted_image.detach()[~mask_pixels]
+                ground_truth_image_hwc[~mask_pixels] = predicted_image.detach()[~mask_pixels]
 
             # Save images
             self._writer.save_image(self._global_step, f"{log_tag}/predicted_image{i:04d}.jpg", predicted_image)
-            self._writer.save_image(self._global_step, f"{log_tag}/ground_truth_image{i:04d}.jpg", ground_truth_image)
+            self._writer.save_image(
+                self._global_step, f"{log_tag}/ground_truth_image{i:04d}.jpg", ground_truth_image_hwc
+            )
 
-            ground_truth_image = ground_truth_image.permute(0, 3, 1, 2).contiguous()  # [1, 3, H, W]
             predicted_image = predicted_image.permute(0, 3, 1, 2).contiguous()  # [1, 3, H, W]
             metrics["psnr"].append(psnr(predicted_image, ground_truth_image))
             metrics["ssim"].append(ssim(predicted_image, ground_truth_image))

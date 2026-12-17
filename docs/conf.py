@@ -21,14 +21,14 @@ author = "Contributors to the OpenVDB Project"
 
 # Stable fvdb-core version shown in installation examples.
 # Updated automatically by fvdb-core's devtools/update-doc-versions.sh during release.
-fvdb_core_stable_version = "0.5.0"
+fvdb_core_stable_version = "0.7.0"
 
 version = fvdb_core_stable_version
 release = fvdb_core_stable_version
 
 rst_prolog = f"""\
-.. |fvdb_core_version_pt210_cu128| replace:: {fvdb_core_stable_version}+pt210.cu128
-.. |fvdb_core_version_pt210_cu130| replace:: {fvdb_core_stable_version}+pt210.cu130
+.. |fvdb_core_version_pt214_cu132| replace:: {fvdb_core_stable_version}+pt214.cu132
+.. |fvdb_core_version_pt214_cu130| replace:: {fvdb_core_stable_version}+pt214.cu130
 """
 
 
@@ -37,7 +37,16 @@ rst_prolog = f"""\
 # Add any Sphinx extension module names here, as strings. They can be
 # extensions coming with Sphinx (named 'sphinx.ext.*') or your custom
 # ones.
-extensions = ["sphinx.ext.autodoc", "sphinx.ext.viewcode", "sphinx.ext.napoleon", "myst_parser"]
+extensions = [
+    "sphinx.ext.autodoc",
+    "sphinx.ext.intersphinx",
+    "sphinx.ext.viewcode",
+    "sphinx.ext.napoleon",
+    "myst_parser",
+]
+
+# fvdb is mocked during the docs build; resolve references to it against its published docs.
+intersphinx_mapping = {"fvdb": ("https://fvdb-core.readthedocs.io/latest/", None)}
 
 myst_enable_extensions = [
     "amsmath",
@@ -84,7 +93,6 @@ autodoc_mock_imports = [
     "dlnr_lite",
     "fvdb",
     "open_clip",
-    "point_cloud_utils",
     "pxr",
     "pye57",
     "sam2",

@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Literal, Protocol
 import torch
 
 from ..enums import CameraModel, ProjectionMethod
-
 from .gaussian_splat_dataset import SfmDataset
 from .gaussian_splatting import GaussianSplat3d
 
@@ -16,12 +15,7 @@ if TYPE_CHECKING:
 
 
 def _needs_depth_render(config: "GaussianSplatReconstructionConfig") -> bool:
-    return (
-        config.sparse_depth_reg > 0.0
-        or config.dense_depth_reg > 0.0
-        or config.interp_depth_reg > 0.0
-        or config.depth_smoothness_reg > 0.0
-    )
+    return config.sparse_depth_reg > 0.0 or config.dense_depth_reg > 0.0
 
 
 @dataclass
@@ -354,7 +348,7 @@ class ImageSpaceRenderBackend:
                 world_to_camera = world_to_camera.contiguous()
                 projection = projection.contiguous()
                 distortion_coeffs = distortion_coeffs.contiguous()
-                height, width = datum["image"].shape[:2]
+                height, width = datum["image"].shape[-2:]
                 camera_model_enum = CameraModel(camera_model)
                 distortion_coeffs_arg = _distortion_coeffs_for_batch(camera_model_enum, distortion_coeffs, model.device)
                 if render_depth:
@@ -435,7 +429,7 @@ class WorldSpaceRenderBackend:
                 world_to_camera = world_to_camera.contiguous()
                 projection = projection.contiguous()
                 distortion_coeffs = distortion_coeffs.contiguous()
-                height, width = datum["image"].shape[:2]
+                height, width = datum["image"].shape[-2:]
                 camera_model_enum = CameraModel(camera_model)
                 distortion_coeffs_arg = _distortion_coeffs_for_batch(camera_model_enum, distortion_coeffs, model.device)
                 render_function = (
